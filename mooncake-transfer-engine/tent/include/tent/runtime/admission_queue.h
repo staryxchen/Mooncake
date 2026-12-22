@@ -20,6 +20,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -196,12 +197,27 @@ class LocalTransferAdmissionQueue {
         TransferStatusEnum terminal_status{TransferStatusEnum::PENDING};
     };
 
+    struct EdfKey {
+        uint64_t deadline_key{0};
+        QueueOwnerId owner_id{0};
+
+        bool operator<(const EdfKey& other) const {
+            if (deadline_key != other.deadline_key) {
+                return deadline_key < other.deadline_key;
+            }
+            return owner_id < other.owner_id;
+        }
+    };
+
     QueueLimits limits_;
     Status limits_status_;
     QueueOwnerId next_owner_id_{1};
     std::map<QueueOwnerId, QueueOwner> owners_;
     std::map<std::pair<uint64_t, size_t>, QueueOwnerId> public_to_owner_;
+    // Pure FIFO queue used only when deadline_aware == false.
     std::deque<QueueOwnerId> fifo_;
+    // Ordered EDF index used only when deadline_aware == true.
+    std::set<EdfKey> edf_queue_;
     size_t outstanding_owners_{0};
     size_t outstanding_bytes_{0};
     size_t outstanding_user_owners_{0};
