@@ -752,6 +752,9 @@ class TransferEngineImpl {
         bool unreachable{false};
     };
 
+    void eraseQueuedOwner(
+        std::unordered_map<QueueOwnerId, QueuedOwnerState>::iterator it);
+
    private:
     std::shared_ptr<Config> conf_;
     HpTcpTransportConfig hp_tcp_transport_config_;
@@ -786,6 +789,11 @@ class TransferEngineImpl {
     RuntimeQueueConfig runtime_queue_config_;
     std::unique_ptr<LocalTransferAdmissionQueue> runtime_queue_;
     std::unordered_map<QueueOwnerId, QueuedOwnerState> queued_owners_;
+    // Secondary indices over queued_owners_, guarded by progress_mutex_ and
+    // populated only when runtime_queue_config_.enabled is true.
+    std::unordered_set<QueueOwnerId> dispatching_owners_;
+    std::unordered_map<Batch*, std::unordered_set<QueueOwnerId>>
+        batch_queued_owners_;
     size_t dispatch_inflight_owners_{0};
     size_t dispatch_inflight_bytes_{0};
     uint64_t next_batch_token_{1};

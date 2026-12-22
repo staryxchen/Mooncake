@@ -1289,6 +1289,53 @@ TEST(AdmissionQueueTest, PromotionDisabledWithoutDeadlineAware) {
     EXPECT_EQ(picked, expected);
 }
 
+TEST(AdmissionQueueTest, GetOwnerPublicStatusTracksOwnerLifecycle) {
+    LocalTransferAdmissionQueue queue({4, 4096, 0, 0});
+    TransferStatusEnum status = TransferStatusEnum::INVALID;
+
+    EXPECT_EQ(queue.getOwnerPublicStatus(0, status).code(),
+              Status::Code::kInvalidArgument);
+    EXPECT_EQ(queue.getOwnerPublicStatus(999, status).code(),
+              Status::Code::kInternalError);
+
+    std::vector<QueueOwnerId> ids;
+    ASSERT_TRUE(
+        queue
+            .tryAdmit(makeSubmit(1, 3,
+                                 {makeOwner(0, 16), makeOwner(1, 16),
+                                  makeOwner(2, 16)}),
+                      ids)
+            .ok());
+    ASSERT_EQ(ids.size(), 3u);
+
+    // Queued owners report PENDING.
+    ASSERT_TRUE(queue.getOwnerPublicStatus(ids[0], status).ok());
+    EXPECT_EQ(status, TransferStatusEnum::PENDING);
+
+    // Dispatching owners report PENDING.
+    auto picked = queue.pickForDispatch(2, 4096);
+    ASSERT_EQ(picked.size(), 2u);
+    ASSERT_TRUE(queue.getOwnerPublicStatus(ids[0], status).ok());
+    EXPECT_EQ(status, TransferStatusEnum::PENDING);
+
+    // Terminal statuses match complete/cancel outcomes.
+    ASSERT_TRUE(queue.complete(ids[0], TransferStatusEnum::COMPLETED).ok());
+    ASSERT_TRUE(queue.complete(ids[1], TransferStatusEnum::FAILED).ok());
+    ASSERT_TRUE(queue.cancel(ids[2]).ok());
+
+    ASSERT_TRUE(queue.getOwnerPublicStatus(ids[0], status).ok());
+    EXPECT_EQ(status, TransferStatusEnum::COMPLETED);
+    ASSERT_TRUE(queue.getOwnerPublicStatus(ids[1], status).ok());
+    EXPECT_EQ(status, TransferStatusEnum::FAILED);
+    ASSERT_TRUE(queue.getOwnerPublicStatus(ids[2], status).ok());
+    EXPECT_EQ(status, TransferStatusEnum::CANCELED);
+
+    // After retireBatch, owner lookup reports stale mapping.
+    ASSERT_TRUE(queue.retireBatch(1).ok());
+    EXPECT_EQ(queue.getOwnerPublicStatus(ids[0], status).code(),
+              Status::Code::kInternalError);
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake

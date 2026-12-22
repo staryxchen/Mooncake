@@ -132,13 +132,6 @@ void ProgressWorker::runner() {
                 queued_.erase(batch_id);
             }
         }
-        // lazyFreeBatch reports the first batch it could not reclaim and logs
-        // the skip itself (rate-limited); the worker only sweeps, so the
-        // status is intentionally dropped at these call sites.
-        if (queue_ready) {
-            (void)impl_->progressRuntimeQueue();
-            (void)impl_->lazyFreeBatch();
-        }
         // progressBatch checks batch liveness under the engine's progress lock.
         // Errors alone do not establish that a batch was freed.
         // Event-driven transports wait for their next notification; polling
@@ -147,17 +140,22 @@ void ProgressWorker::runner() {
         // only if freeBatch has already marked it free_requested.
         if (batch_id) {
             progress(batch_id);
-            (void)impl_->progressRuntimeQueue();
-            (void)impl_->lazyFreeBatch();
         }
         // Keep an absolute deadline so a stream of wakes for other batches
         // cannot indefinitely postpone these polls.
         for (auto id : polling_due) {
             if (id != batch_id) progress(id);
         }
-        if (fallback_due) {
-            if (queue_active && fallback_interval_.count() > 0)
-                (void)impl_->progressRuntimeQueue();
+        const bool should_progress_queue =
+            queue_ready || batch_id != 0 ||
+            (fallback_due && queue_active && fallback_interval_.count() > 0);
+        if (should_progress_queue) {
+            (void)impl_->progressRuntimeQueue();
+        }
+        // lazyFreeBatch reports the first batch it could not reclaim and logs
+        // the skip itself (rate-limited); the worker only sweeps, so the
+        // status is intentionally dropped at this call site.
+        if (queue_ready || batch_id != 0 || fallback_due) {
             (void)impl_->lazyFreeBatch();
         }
     }
