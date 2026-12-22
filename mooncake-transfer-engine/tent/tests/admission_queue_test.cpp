@@ -1289,6 +1289,187 @@ TEST(AdmissionQueueTest, PromotionDisabledWithoutDeadlineAware) {
     EXPECT_EQ(picked, expected);
 }
 
+TEST(AdmissionQueueTest,
+     PromotionWithExpiredAndInterleavedAdmitPreservesOrder) {
+    QueueLimits limits = promotionLimits(500);
+    LocalTransferAdmissionQueue queue(limits);
+    queue.setDegradationPolicy(nullptr, DegradationHooks{},
+                               [] { return uint64_t{1000}; });
+
+    // Admit expired (dl <= now), two promoted (now < dl < now + 500),
+    // comfortable (dl >= now + 500), and no-deadline (dl == 0) owners.
+    std::vector<QueueOwnerId> ids;
+    auto s1 = queue.tryAdmit(
+        makeSubmit(1, 5,
+                   {makeOwnerWithDeadline(0, 16, 900),   // id 1: expired
+                    makeOwnerWithDeadline(1, 16, 1100),  // id 2: promoted
+                    makeOwnerWithDeadline(2, 16, 1200),  // id 3: promoted
+                    makeOwnerWithDeadline(3, 16, 5000),  // id 4: comfortable
+                    makeOwnerWithDeadline(4, 16, 0)}),   // id 5: no deadline
+        ids);
+    ASSERT_EQ(s1.code(), Status::Code::kOk);
+
+    // First dispatch should pick the earliest promoted owner (id 2, dl=1100).
+    auto p1 = queue.pickForDispatch(1, 1 << 20);
+    ASSERT_EQ(p1, (std::vector<QueueOwnerId>{2}));
+
+    // Interleave a new admission with an earlier promoted deadline (dl=1050)
+    // and an even earlier expired deadline (dl=800). The underlying EDF index
+    // must remain strictly ordered despite the previous promoted dispatch.
+    auto s2 = queue.tryAdmit(
+        makeSubmit(2, 2,
+                   {makeOwnerWithDeadline(0, 16, 1050),   // id 6: promoted
+                    makeOwnerWithDeadline(1, 16, 800)}),  // id 7: expired
+        ids);
+    ASSERT_EQ(s2.code(), Status::Code::kOk);
+
+    // Subsequent dispatches must drain remaining promoted owners in EDF order
+    // (id 6 then id 3), followed by expired owners in EDF order (id 7 then
+    // id 1), then comfortable (id 4), then no-deadline (id 5).
+    EXPECT_EQ(queue.pickForDispatch(1, 1 << 20),
+              (std::vector<QueueOwnerId>{6}));
+    EXPECT_EQ(queue.pickForDispatch(1, 1 << 20),
+              (std::vector<QueueOwnerId>{3}));
+    EXPECT_EQ(queue.pickForDispatch(1, 1 << 20),
+              (std::vector<QueueOwnerId>{7}));
+    EXPECT_EQ(queue.pickForDispatch(1, 1 << 20),
+              (std::vector<QueueOwnerId>{1}));
+    EXPECT_EQ(queue.pickForDispatch(1, 1 << 20),
+              (std::vector<QueueOwnerId>{4}));
+    EXPECT_EQ(queue.pickForDispatch(1, 1 << 20),
+              (std::vector<QueueOwnerId>{5}));
+    EXPECT_TRUE(queue.pickForDispatch(1, 1 << 20).empty());
+}
+
+TEST(AdmissionQueueTest, PromotionByteBudgetBlocksNonPromotedBypass) {
+    QueueLimits limits = promotionLimits(500);
+    LocalTransferAdmissionQueue queue(limits);
+    queue.setDegradationPolicy(nullptr, DegradationHooks{},
+                               [] { return uint64_t{1000}; });
+
+    // Promoted owner (id 2) requires 1024 bytes; non-promoted owners (id 1
+    // expired, id 3 comfortable) only require 16 bytes.
+    std::vector<QueueOwnerId> ids;
+    auto status = queue.tryAdmit(
+        makeSubmit(1, 3,
+                   {makeOwnerWithDeadline(0, 16, 900),     // id 1: expired
+                    makeOwnerWithDeadline(1, 1024, 1200),  // id 2: promoted
+                    makeOwnerWithDeadline(2, 16, 5000)}),  // id 3: comfortable
+        ids);
+    ASSERT_EQ(status.code(), Status::Code::kOk);
+
+    // With a 512-byte budget, head-of-line promoted owner (1024 bytes) blocks
+    // dispatch rather than letting smaller non-promoted owners jump ahead.
+    EXPECT_TRUE(queue.pickForDispatch(4, 512).empty());
+
+    // With sufficient byte budget, promoted owner dispatches first.
+    auto picked = queue.pickForDispatch(4, 4096);
+    EXPECT_EQ(picked, (std::vector<QueueOwnerId>{2, 1, 3}));
+}
+
+TEST(AdmissionQueueTest, PromotionOverflowBoundaryAndBulkCancelCleanup) {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    constexpr uint64_t kNow = kMax - 100;
+
+    // Case 1: now_ns + promotion_slack_ns overflows uint64_t.
+    {
+        QueueLimits limits{8, 1 << 20, 0, 0};
+        limits.deadline_aware = true;
+        limits.promotion_slack_ns = 1000;  // kNow + 1000 would overflow
+        LocalTransferAdmissionQueue queue(limits);
+        queue.setDegradationPolicy(nullptr, DegradationHooks{},
+                                   [] { return kNow; });
+
+        std::vector<QueueOwnerId> ids;
+        auto status = queue.tryAdmit(
+            makeSubmit(1, 4,
+                       {makeOwnerWithDeadline(0, 16, 0),          // id 1: no dl
+                        makeOwnerWithDeadline(1, 16, kNow - 10),  // id 2: exp
+                        makeOwnerWithDeadline(2, 16, kNow + 50),  // id 3: promo
+                        makeOwnerWithDeadline(3, 16, kNow + 20)}),  // id 4: p
+            ids);
+        ASSERT_EQ(status.code(), Status::Code::kOk);
+
+        // Promoted owners (id 4, id 3) come first, then expired (id 2), and
+        // no-deadline (id 1) stays last without being misclassified as
+        // promoted.
+        auto picked = queue.pickForDispatch(4, 1 << 20);
+        EXPECT_EQ(picked, (std::vector<QueueOwnerId>{4, 3, 2, 1}));
+    }
+
+    // Case 2: now_ns == UINT64_MAX (upper_bound at max key).
+    {
+        QueueLimits limits{4, 1 << 20, 0, 0};
+        limits.deadline_aware = true;
+        limits.promotion_slack_ns = 500;
+        LocalTransferAdmissionQueue queue(limits);
+        queue.setDegradationPolicy(nullptr, DegradationHooks{},
+                                   [] { return kMax; });
+
+        std::vector<QueueOwnerId> ids;
+        auto status =
+            queue.tryAdmit(makeSubmit(1, 2,
+                                      {makeOwnerWithDeadline(0, 16, 0),
+                                       makeOwnerWithDeadline(1, 16, kMax - 1)}),
+                           ids);
+        ASSERT_EQ(status.code(), Status::Code::kOk);
+
+        auto picked = queue.pickForDispatch(4, 1 << 20);
+        EXPECT_EQ(picked, (std::vector<QueueOwnerId>{2, 1}));
+    }
+
+    // Case 3: Bulk cancel in deadline_aware + promotion mode cleans up
+    // edf_queue_ entries cleanly and preserves exact order for survivors.
+    {
+        constexpr size_t kTotal = 256;
+        QueueLimits limits{kTotal, kTotal * 64, 0, 0};
+        limits.deadline_aware = true;
+        limits.promotion_slack_ns = 1000;
+        LocalTransferAdmissionQueue queue(limits);
+        queue.setDegradationPolicy(nullptr, DegradationHooks{},
+                                   [] { return uint64_t{10'000}; });
+
+        QueueSubmit submit;
+        submit.batch_token = 1;
+        submit.batch_slots_left = kTotal;
+        submit.owners.reserve(kTotal);
+        for (size_t i = 0; i < kTotal; ++i) {
+            submit.owners.push_back(
+                makeOwnerWithDeadline(i, 64, 10'100 + (kTotal - i) * 10));
+        }
+        std::vector<QueueOwnerId> ids;
+        ASSERT_EQ(queue.tryAdmit(submit, ids).code(), Status::Code::kOk);
+        ASSERT_EQ(ids.size(), kTotal);
+
+        // Cancel all except 3 owners (one promoted, one comfortable, one
+        // earliest promoted).
+        const QueueOwnerId keep_a = ids[kTotal - 1];  // dl = 10110 (promoted)
+        const QueueOwnerId keep_b = ids[kTotal - 5];  // dl = 10150 (promoted)
+        const QueueOwnerId keep_c = ids[0];           // dl = 12660 (comfort)
+        for (QueueOwnerId id : ids) {
+            if (id == keep_a || id == keep_b || id == keep_c) continue;
+            ASSERT_EQ(queue.cancel(id).code(), Status::Code::kOk);
+        }
+        // Idempotent second cancel must succeed.
+        ASSERT_EQ(queue.cancel(ids[1]).code(), Status::Code::kOk);
+
+        EXPECT_EQ(queue.outstandingOwners(), 3u);
+        EXPECT_EQ(queue.outstandingBytes(), 3u * 64u);
+
+        auto picked = queue.pickForDispatch(8, 1 << 20);
+        EXPECT_EQ(picked, (std::vector<QueueOwnerId>{keep_a, keep_b, keep_c}));
+        EXPECT_TRUE(queue.pickForDispatch(8, 1 << 20).empty());
+
+        for (QueueOwnerId id : picked) {
+            ASSERT_EQ(queue.complete(id, TransferStatusEnum::COMPLETED).code(),
+                      Status::Code::kOk);
+        }
+        EXPECT_EQ(queue.outstandingOwners(), 0u);
+        EXPECT_EQ(queue.outstandingBytes(), 0u);
+        ASSERT_EQ(queue.retireBatch(1).code(), Status::Code::kOk);
+    }
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake

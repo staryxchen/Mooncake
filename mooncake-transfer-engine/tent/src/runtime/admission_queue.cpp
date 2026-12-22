@@ -15,7 +15,6 @@
 #include "tent/runtime/admission_queue.h"
 #include "tent/runtime/deadline_mlu.h"
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <limits>
@@ -188,24 +187,13 @@ Status LocalTransferAdmissionQueue::tryAdmit(
         for (const auto derived_task_id : owner_input.derived_task_ids) {
             public_to_owner_[{submit.batch_token, derived_task_id}] = owner_id;
         }
-        // RFC #2519 step 2: keep fifo_ ordered on admission so pickForDispatch
-        // never has to re-sort. Default (deadline_aware == false) appends in
-        // strict FIFO. When deadline-aware, insert at the earliest-deadline-
-        // first position; upper_bound places a new owner *after* existing
-        // owners with the same deadline, preserving FIFO order among ties.
+        // RFC #2519 step 2: default (deadline_aware == false) appends to fifo_
+        // in O(1) strict FIFO. When deadline-aware, insert into edf_queue_ in
+        // O(log N), ordered by (deadlineKey, owner_id) so ties preserve FIFO
+        // order via monotonically increasing owner_id.
         if (limits_.deadline_aware) {
-            const uint64_t key = deadlineKey(owner.request.deadline_ns);
-            auto pos = std::upper_bound(
-                fifo_.begin(), fifo_.end(), key,
-                [this](uint64_t k, QueueOwnerId id) {
-                    auto it = owners_.find(id);
-                    uint64_t d =
-                        (it == owners_.end())
-                            ? std::numeric_limits<uint64_t>::max()
-                            : deadlineKey(it->second.request.deadline_ns);
-                    return k < d;
-                });
-            fifo_.insert(pos, owner_id);
+            edf_queue_.insert(
+                EdfKey{deadlineKey(owner.request.deadline_ns), owner_id});
         } else {
             fifo_.push_back(owner_id);
         }
@@ -244,21 +232,45 @@ std::vector<QueueOwnerId> LocalTransferAdmissionQueue::pickForDispatch(
     std::vector<QueueOwnerId> picked;
     if (max_owners == 0 || max_bytes == 0) return picked;
 
-    // RFC #2519 step 2 (opt-in): earliest-deadline-first dispatch. When
-    // deadline_aware, fifo_ is kept EDF-ordered at admission time (see
-    // tryAdmit's ordered insert), so there is nothing to sort here — we just
-    // consume from the front. This keeps the hot dispatch path O(picked)
-    // instead of re-sorting the whole queue on every call. Default
-    // (deadline_aware == false) is plain FIFO.
-    //
-    // RFC #2519 step 3 (opt-in): drop is active only when a positive threshold,
-    // deadline awareness, and a bandwidth provider are all present.
+    size_t used_owners = 0;
+    size_t used_bytes = 0;
+    if (!limits_.deadline_aware) {
+        while (!fifo_.empty() && used_owners < max_owners) {
+            auto owner_id = fifo_.front();
+            auto owner_it = owners_.find(owner_id);
+            // Non-queued entries should not normally remain in fifo_, but stale
+            // entries are skipped defensively so retireBatch() does not need to
+            // scan the dispatch queue.
+            if (owner_it == owners_.end() ||
+                owner_it->second.state != QueueState::Queued) {
+                fifo_.pop_front();
+                continue;
+            }
+
+            const auto& owner = owner_it->second;
+            const size_t remaining_bytes = max_bytes - used_bytes;
+            if (owner.request.length > remaining_bytes) break;
+
+            fifo_.pop_front();
+            owner_it->second.state = QueueState::Dispatching;
+            if (owner.degradation_eligible)
+                dispatching_bytes_ += owner.request.length;
+            picked.push_back(owner_id);
+            ++used_owners;
+            used_bytes += owner.request.length;
+        }
+        return picked;
+    }
+
+    // RFC #2519 step 2/3/4 (deadline_aware == true): edf_queue_ stays strictly
+    // ordered by (deadlineKey, owner_id). Promotion scans only the contiguous
+    // critical-slack range (now_ns, now_ns + promotion_slack_ns) via an
+    // O(log N) cursor without mutating or reordering remaining entries.
     const bool drop_enabled =
-        limits_.deadline_aware && limits_.mlu_local_threshold > 0.0 &&
+        limits_.mlu_local_threshold > 0.0 &&
         (static_cast<bool>(bandwidth_provider_) ||
          static_cast<bool>(transport_bandwidth_provider_));
-    const bool promotion_enabled =
-        limits_.deadline_aware && limits_.promotion_slack_ns > 0;
+    const bool promotion_enabled = limits_.promotion_slack_ns > 0;
     const bool need_now = drop_enabled || promotion_enabled;
     const uint64_t now_ns =
         need_now
@@ -270,22 +282,6 @@ std::vector<QueueOwnerId> LocalTransferAdmissionQueue::pickForDispatch(
                                  .time_since_epoch())
                              .count()))
             : 0;
-
-    // Deadline proximity promotion: partition fifo_ so owners with critical
-    // slack (deadline approaching within promotion_slack_ns) appear before
-    // owners with comfortable slack or no deadline. stable_partition preserves
-    // relative EDF order within each group.
-    if (promotion_enabled) {
-        std::stable_partition(fifo_.begin(), fifo_.end(), [&](QueueOwnerId id) {
-            auto it = owners_.find(id);
-            if (it == owners_.end() || it->second.state != QueueState::Queued) {
-                return false;
-            }
-            const uint64_t dl = it->second.request.deadline_ns;
-            if (dl == 0 || dl <= now_ns) return false;
-            return (dl - now_ns) < limits_.promotion_slack_ns;
-        });
-    }
 
     // True if the owner is predicted to miss its deadline hard enough to
     // drop, by the same DeadlineMlu the RDMA workers order QP slots with.
@@ -344,18 +340,18 @@ std::vector<QueueOwnerId> LocalTransferAdmissionQueue::pickForDispatch(
         }
     };
 
-    size_t used_owners = 0;
-    size_t used_bytes = 0;
-    while (!fifo_.empty() && used_owners < max_owners) {
-        auto owner_id = fifo_.front();
+    enum class ConsumeResult {
+        Continue,
+        BlockedByBytes,
+    };
+    auto consumeEdfEntry =
+        [&](std::set<EdfKey>::iterator& it) -> ConsumeResult {
+        const QueueOwnerId owner_id = it->owner_id;
         auto owner_it = owners_.find(owner_id);
-        // Non-queued entries should not normally remain in fifo_, but stale
-        // entries are skipped defensively so retireBatch() does not need to
-        // scan the dispatch queue.
         if (owner_it == owners_.end() ||
             owner_it->second.state != QueueState::Queued) {
-            fifo_.pop_front();
-            continue;
+            it = edf_queue_.erase(it);
+            return ConsumeResult::Continue;
         }
 
         // Step 3: an owner predicted to miss its deadline is dropped (not
@@ -363,22 +359,52 @@ std::vector<QueueOwnerId> LocalTransferAdmissionQueue::pickForDispatch(
         // queue is EDF-ordered, later owners have looser deadlines, so we keep
         // scanning rather than stopping.
         if (shouldDrop(owner_it->second, dispatching_bytes_)) {
-            fifo_.pop_front();
+            it = edf_queue_.erase(it);
             dropOwner(owner_id, owner_it->second);
-            continue;
+            return ConsumeResult::Continue;
         }
 
         const auto& owner = owner_it->second;
         const size_t remaining_bytes = max_bytes - used_bytes;
-        if (owner.request.length > remaining_bytes) break;
+        if (owner.request.length > remaining_bytes) {
+            return ConsumeResult::BlockedByBytes;
+        }
 
-        fifo_.pop_front();
+        it = edf_queue_.erase(it);
         owner_it->second.state = QueueState::Dispatching;
         if (owner.degradation_eligible)
             dispatching_bytes_ += owner.request.length;
         picked.push_back(owner_id);
         ++used_owners;
         used_bytes += owner.request.length;
+        return ConsumeResult::Continue;
+    };
+
+    bool blocked_by_bytes = false;
+    if (promotion_enabled) {
+        const uint64_t promo_end =
+            (limits_.promotion_slack_ns >=
+             std::numeric_limits<uint64_t>::max() - now_ns)
+                ? std::numeric_limits<uint64_t>::max()
+                : now_ns + limits_.promotion_slack_ns;
+        auto it = edf_queue_.upper_bound(
+            EdfKey{now_ns, std::numeric_limits<QueueOwnerId>::max()});
+        while (it != edf_queue_.end() && it->deadline_key < promo_end &&
+               used_owners < max_owners) {
+            if (consumeEdfEntry(it) == ConsumeResult::BlockedByBytes) {
+                blocked_by_bytes = true;
+                break;
+            }
+        }
+    }
+
+    if (!blocked_by_bytes) {
+        auto it = edf_queue_.begin();
+        while (it != edf_queue_.end() && used_owners < max_owners) {
+            if (consumeEdfEntry(it) == ConsumeResult::BlockedByBytes) {
+                break;
+            }
+        }
     }
     return picked;
 }
@@ -433,6 +459,10 @@ Status LocalTransferAdmissionQueue::cancel(QueueOwnerId owner_id) {
             "queue owner is already dispatching" LOC_MARK);
     }
 
+    if (limits_.deadline_aware) {
+        edf_queue_.erase(
+            EdfKey{deadlineKey(owner.request.deadline_ns), owner_id});
+    }
     owner.state = QueueState::Terminal;
     owner.terminal_status = TransferStatusEnum::CANCELED;
     --outstanding_owners_;
