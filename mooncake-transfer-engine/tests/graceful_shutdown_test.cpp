@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -26,8 +27,30 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
+#include "graceful_shutdown.h"
 #include "transfer_engine.h"
+#include "transfer_engine_impl.h"
+
+namespace mooncake {
+class TransferEngineImplTestPeer {
+   public:
+    static std::shared_ptr<ShutdownToken> shutdownToken(
+        TransferEngine& engine) {
+        std::lock_guard<std::mutex> lock(engine.free_mutex_);
+        return engine.shutdown_token_;
+    }
+
+    static std::shared_ptr<TransferEngineImpl> implementation(
+        TransferEngine& engine) {
+        std::lock_guard<std::mutex> lock(engine.free_mutex_);
+        return engine.impl_;
+    }
+};
+}  // namespace mooncake
 
 extern char** environ;
 
@@ -268,6 +291,151 @@ TEST(GracefulShutdownTest, ForkAfterInstallDoesNotHangChildSignal) {
 
 TEST(GracefulShutdownTest, MultipleEngines) {
     expectGracefulExit(ChildMode::kMultiple, SIGTERM);
+}
+
+TEST(GracefulShutdownTest, ReentrantDetachFromShutdownDoesNotDeadlock) {
+    auto engine = std::make_unique<TransferEngine>(false);
+    engine->enableGracefulShutdown();
+    auto token = TransferEngineImplTestPeer::shutdownToken(*engine);
+    ASSERT_NE(token, nullptr);
+
+    // shutdown() calls engine->freeEngine(), which calls token->detach() on
+    // the same thread. This must complete without self-deadlock and remain
+    // idempotent across subsequent calls and destruction.
+    token->shutdown();
+    token->shutdown();
+    EXPECT_EQ(engine->freeEngine(), 0);
+    engine.reset();
+}
+
+TEST(GracefulShutdownTest, ConcurrentShutdownAndDestruction) {
+    constexpr int kIterations = 100;
+    for (int i = 0; i < kIterations; ++i) {
+        auto engine = std::make_unique<TransferEngine>(false);
+        engine->enableGracefulShutdown();
+        auto token = TransferEngineImplTestPeer::shutdownToken(*engine);
+        ASSERT_NE(token, nullptr);
+
+        std::atomic<bool> start{false};
+        std::thread shutdown_thread([&]() {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            token->shutdown();
+        });
+
+        start.store(true, std::memory_order_release);
+        engine.reset();
+        shutdown_thread.join();
+    }
+}
+
+TEST(GracefulShutdownTest, ConcurrentShutdownAndMoveConstruct) {
+    constexpr int kIterations = 100;
+    for (int i = 0; i < kIterations; ++i) {
+        auto source = std::make_unique<TransferEngine>(false);
+        source->enableGracefulShutdown();
+        auto token = TransferEngineImplTestPeer::shutdownToken(*source);
+        ASSERT_NE(token, nullptr);
+
+        std::atomic<bool> start{false};
+        std::thread shutdown_thread([&]() {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            token->shutdown();
+        });
+
+        start.store(true, std::memory_order_release);
+        TransferEngine moved(std::move(*source));
+        source.reset();
+        shutdown_thread.join();
+        EXPECT_EQ(moved.freeEngine(), 0);
+    }
+}
+
+TEST(GracefulShutdownTest, ConcurrentShutdownAndMoveAssign) {
+    constexpr int kIterations = 100;
+    for (int i = 0; i < kIterations; ++i) {
+        auto source = std::make_unique<TransferEngine>(false);
+        auto target = std::make_unique<TransferEngine>(false);
+        source->enableGracefulShutdown();
+        target->enableGracefulShutdown();
+        auto source_token = TransferEngineImplTestPeer::shutdownToken(*source);
+        auto target_token = TransferEngineImplTestPeer::shutdownToken(*target);
+        ASSERT_NE(source_token, nullptr);
+        ASSERT_NE(target_token, nullptr);
+
+        std::atomic<bool> start{false};
+        std::thread source_shutdown_thread([&]() {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            source_token->shutdown();
+        });
+        std::thread target_shutdown_thread([&]() {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            target_token->shutdown();
+        });
+
+        start.store(true, std::memory_order_release);
+        *target = std::move(*source);
+        source.reset();
+        source_shutdown_thread.join();
+        target_shutdown_thread.join();
+        target.reset();
+    }
+}
+
+TEST(GracefulShutdownTest, ConcurrentTransferEngineFreeEngine) {
+    constexpr int kIterations = 50;
+    constexpr int kThreads = 4;
+    for (int i = 0; i < kIterations; ++i) {
+        auto engine = std::make_unique<TransferEngine>(false);
+        engine->enableGracefulShutdown();
+
+        std::atomic<bool> start{false};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&]() {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                EXPECT_EQ(engine->freeEngine(), 0);
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& thread : threads) {
+            thread.join();
+        }
+    }
+}
+
+TEST(GracefulShutdownTest, ConcurrentTransferEngineImplFreeEngine) {
+    constexpr int kIterations = 50;
+    constexpr int kThreads = 4;
+    for (int i = 0; i < kIterations; ++i) {
+        auto impl = std::make_shared<TransferEngineImpl>(false);
+
+        std::atomic<bool> start{false};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&]() {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                EXPECT_EQ(impl->freeEngine(), 0);
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& thread : threads) {
+            thread.join();
+        }
+    }
 }
 
 int main(int argc, char** argv) {

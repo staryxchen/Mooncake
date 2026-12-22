@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -549,6 +550,7 @@ class TransferEngineImpl {
 
     void clearSkipRegistrationLocked(void* addr);
 
+    std::mutex free_mutex_;
     std::shared_ptr<TransferMetadata> metadata_;
     bool rpc_meta_entry_conflict_ = false;
     std::string local_server_name_;

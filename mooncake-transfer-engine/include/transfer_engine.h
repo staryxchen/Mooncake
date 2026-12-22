@@ -469,6 +469,7 @@ class TransferEngine {
     std::unique_ptr<Transport> tent_compat_transport_;
     std::mutex tent_compat_transport_mutex_;
     std::once_flag tent_compat_log_once_;
+    std::mutex free_mutex_;
     std::shared_ptr<ShutdownToken> shutdown_token_;
     // Classic callers provide this through TransferEngine(auto_discover,
     // filter) before init() creates the native TENT engine.
