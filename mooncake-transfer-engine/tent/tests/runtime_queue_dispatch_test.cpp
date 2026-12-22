@@ -42,6 +42,26 @@ class TransferEngineImplTestPeer {
     static size_t queuedOwners(tent::TransferEngineImpl& engine) {
         return engine.queued_owners_.size();
     }
+    static size_t dispatchingOwners(tent::TransferEngineImpl& engine) {
+        return engine.dispatching_owners_.size();
+    }
+    static size_t batchQueuedOwnerCount(tent::TransferEngineImpl& engine) {
+        size_t total = 0;
+        for (const auto& entry : engine.batch_queued_owners_) {
+            total += entry.second.size();
+        }
+        return total;
+    }
+    static size_t batchQueuedOwnerBuckets(tent::TransferEngineImpl& engine) {
+        return engine.batch_queued_owners_.size();
+    }
+    static tent::Status progressRuntimeQueue(tent::TransferEngineImpl& engine) {
+        return engine.progressRuntimeQueue();
+    }
+    static tent::Status cancelQueuedOwners(tent::TransferEngineImpl& engine,
+                                           tent::BatchID batch_id) {
+        return engine.cancelQueuedOwners(batch_id);
+    }
     static size_t windowOwners(tent::TransferEngineImpl& engine) {
         return engine.dispatch_inflight_owners_;
     }
@@ -1517,6 +1537,349 @@ TEST(RuntimeQueueDispatch, TcpCapsPreservePublicMappingAndOwnerBytes) {
             }
         }
     }
+}
+
+TEST(RuntimeQueueDispatch, GetBatchStatusDefersRefillUntilAfterLoop) {
+    constexpr size_t kWindowOwners = 32;
+    constexpr size_t kTotalTasks = 64;
+    constexpr size_t kReqLen = 4096;
+
+    auto cfg = makeRuntimeQueueConfig(kWindowOwners, 1UL << 20);
+    cfg->set("runtime_queue/max_outstanding_owners", kTotalTasks);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    class RefillOrderTrackingTransport : public FakeTransport {
+       public:
+        explicit RefillOrderTrackingTransport(std::atomic<bool>& allow_complete)
+            : FakeTransport(RDMA, [&allow_complete](const Request& request,
+                                                    int) {
+                  if (!allow_complete.load(std::memory_order_acquire)) {
+                      return TransferStatus{TransferStatusEnum::PENDING, 0};
+                  }
+                  return TransferStatus{TransferStatusEnum::COMPLETED,
+                                        request.length};
+              }) {}
+
+        Status submitTransferTasks(
+            SubBatchRef batch, const std::vector<Request>& requests) override {
+            const int seen_status_calls =
+                status_calls.load(std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                status_calls_at_submit_.push_back(seen_status_calls);
+            }
+            return FakeTransport::submitTransferTasks(batch, requests);
+        }
+
+        std::vector<int> statusCallsAtSubmit() const {
+            std::lock_guard<std::mutex> lk(mu_);
+            return status_calls_at_submit_;
+        }
+
+       private:
+        mutable std::mutex mu_;
+        std::vector<int> status_calls_at_submit_;
+    };
+
+    std::atomic<bool> allow_complete{false};
+    auto fake_rdma =
+        std::make_shared<RefillOrderTrackingTransport>(allow_complete);
+    installFakeRdma(engine, fake_rdma);
+
+    std::vector<uint8_t> buffer(kReqLen * kTotalTasks, 0x33);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+
+    BatchID batch = engine.allocateBatch(kTotalTasks);
+    ASSERT_NE(batch, (BatchID)0);
+    std::vector<Request> requests;
+    requests.reserve(kTotalTasks);
+    for (size_t i = 0; i < kTotalTasks; ++i) {
+        requests.push_back(makeLocalWrite(buffer.data() + i * kReqLen, kReqLen));
+    }
+    ASSERT_TRUE(engine.submitTransfer(batch, requests).ok());
+    ASSERT_EQ(fake_rdma->submit_calls.load(), static_cast<int>(kWindowOwners));
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine),
+              kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), kTotalTasks);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine),
+              kTotalTasks);
+
+    allow_complete.store(true, std::memory_order_release);
+    TransferStatus overall{};
+    ASSERT_TRUE(engine.getTransferStatus(batch, overall).ok());
+    EXPECT_EQ(overall.s, TransferStatusEnum::PENDING);
+
+    // All 32 in-window tasks must have been polled before any of the 32
+    // queued tasks was dispatched in the single post-loop refill.
+    const auto submit_marks = fake_rdma->statusCallsAtSubmit();
+    ASSERT_EQ(submit_marks.size(), kTotalTasks);
+    for (size_t i = 0; i < kWindowOwners; ++i) {
+        EXPECT_EQ(submit_marks[i], 0);
+    }
+    for (size_t i = kWindowOwners; i < kTotalTasks; ++i) {
+        EXPECT_EQ(submit_marks[i], static_cast<int>(kWindowOwners))
+            << "queued task " << i
+            << " should be dispatched only after all K=" << kWindowOwners
+            << " in-window tasks were polled";
+    }
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine),
+              kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine),
+              kWindowOwners);
+
+    // Second poll completes the newly dispatched wave and drains all indices.
+    ASSERT_TRUE(engine.getTransferStatus(batch, overall).ok());
+    EXPECT_EQ(overall.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(overall.transferred_bytes, kReqLen * kTotalTasks);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine), 0u);
+
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(RuntimeQueueDispatch, SecondaryIndicesStayConsistentAcrossMixedPaths) {
+    constexpr size_t kReqLen = 4096;
+    auto cfg = makeRuntimeQueueConfig(2, 1UL << 20);
+    cfg->set("runtime_queue/max_outstanding_owners", 16UL);
+    cfg->set("runtime_queue/deadline_aware", true);
+    cfg->set("runtime_queue/mlu_local_threshold", 1.0);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto checkInvariants = [&engine]() {
+        EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine),
+                  TransferEngineImplTestPeer::windowOwners(engine));
+        EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine),
+                  TransferEngineImplTestPeer::queuedOwners(engine));
+    };
+
+    std::atomic<bool> complete_first_only{false};
+    std::atomic<bool> complete_all{false};
+    std::vector<uint8_t> buffer(kReqLen * 8, 0x44);
+    auto fake_rdma = std::make_shared<FakeTransport>(
+        RDMA, [&complete_first_only, &complete_all,
+               &buffer](const Request& request, int) {
+            if (complete_all.load(std::memory_order_acquire) ||
+                (complete_first_only.load(std::memory_order_acquire) &&
+                 request.source == buffer.data())) {
+                return TransferStatus{TransferStatusEnum::COMPLETED,
+                                      request.length};
+            }
+            return TransferStatus{TransferStatusEnum::PENDING, 0};
+        });
+    installFakeRdma(engine, fake_rdma);
+    TransferEngineImplTestPeer::setBandwidthProvider(engine, 1.0);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+
+    // Batch A: 3 requests (2 dispatched, 1 queued).
+    BatchID batch_a = engine.allocateBatch(3);
+    ASSERT_NE(batch_a, (BatchID)0);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch_a,
+                            {makeLocalWrite(buffer.data(), kReqLen),
+                             makeLocalWrite(buffer.data() + kReqLen, kReqLen),
+                             makeLocalWrite(buffer.data() + 2 * kReqLen,
+                                            kReqLen)})
+            .ok());
+    checkInvariants();
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine), 2u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine), 1u);
+
+    // Batch B: 2 queued requests.
+    BatchID batch_b = engine.allocateBatch(2);
+    ASSERT_NE(batch_b, (BatchID)0);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(
+                batch_b,
+                {makeLocalWrite(buffer.data() + 3 * kReqLen, kReqLen),
+                 makeLocalWrite(buffer.data() + 4 * kReqLen, kReqLen)})
+            .ok());
+    checkInvariants();
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine), 2u);
+
+    // Batch C: 1 infeasible deadline request (dropped on refill) + 1 normal.
+    BatchID batch_c = engine.allocateBatch(2);
+    ASSERT_NE(batch_c, (BatchID)0);
+    auto infeasible = makeLocalWrite(buffer.data() + 5 * kReqLen, kReqLen);
+    infeasible.deadline_ns =
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count()) +
+        1'000'000'000ULL;
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(
+                batch_c,
+                {infeasible,
+                 makeLocalWrite(buffer.data() + 6 * kReqLen, kReqLen)})
+            .ok());
+    checkInvariants();
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 7u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine), 3u);
+
+    // 1) cancelQueuedOwner path on Batch B task 0.
+    ASSERT_TRUE(engine.cancelTransfer(batch_b, 0).ok());
+    checkInvariants();
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 6u);
+
+    // 2) finishQueuedOwner + finishDroppedOwner path: completing Batch A task 0
+    // triggers refill, which drops Batch C's infeasible deadline request and
+    // dispatches Batch A task 2.
+    complete_first_only.store(true, std::memory_order_release);
+    TransferStatus task_status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch_a, 0, task_status).ok());
+    EXPECT_EQ(task_status.s, TransferStatusEnum::COMPLETED);
+    checkInvariants();
+    TransferStatus dropped_status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch_c, 0, dropped_status).ok());
+    EXPECT_EQ(dropped_status.s, TransferStatusEnum::CANCELED);
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 4u);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine), 2u);
+
+    // 3) detachQueuedOwnersOfBatch path on Batch A (2 dispatching owners).
+    TransferEngineImplTestPeer::adoptDeferredBatches(engine, {batch_a});
+    checkInvariants();
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 2u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine), 2u);
+
+    // 4) Refill and complete remaining owners in Batch B and Batch C.
+    complete_all.store(true, std::memory_order_release);
+    ASSERT_TRUE(TransferEngineImplTestPeer::progressRuntimeQueue(engine).ok());
+    checkInvariants();
+    TransferStatus batch_b_status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch_b, batch_b_status).ok());
+    EXPECT_EQ(batch_b_status.s, TransferStatusEnum::CANCELED);
+    TransferStatus batch_c_status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch_c, batch_c_status).ok());
+    EXPECT_EQ(batch_c_status.s, TransferStatusEnum::CANCELED);
+
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::queueOutstandingOwners(engine), 0u);
+
+    EXPECT_TRUE(engine.freeBatch(batch_b).ok());
+    EXPECT_TRUE(engine.freeBatch(batch_c).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(RuntimeQueueDispatch, HighQueueDepthTouchesOnlyWindowAndTargetBatch) {
+    constexpr size_t kWindowOwners = 16;
+    constexpr size_t kNumBatches = 20;
+    constexpr size_t kTasksPerBatch = 100;
+    constexpr size_t kTotalOwners = kNumBatches * kTasksPerBatch;
+    constexpr size_t kReqLen = 64;
+
+    auto cfg = makeRuntimeQueueConfig(kWindowOwners, 64UL << 20);
+    cfg->set("runtime_queue/max_outstanding_owners", kTotalOwners);
+    cfg->set("runtime_queue/max_outstanding_bytes", 64UL << 20);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::atomic<bool> allow_complete{false};
+    auto fake_rdma = std::make_shared<FakeTransport>(
+        RDMA, [&allow_complete](const Request& request, int) {
+            if (!allow_complete.load(std::memory_order_acquire)) {
+                return TransferStatus{TransferStatusEnum::PENDING, 0};
+            }
+            return TransferStatus{TransferStatusEnum::COMPLETED,
+                                  request.length};
+        });
+    installFakeRdma(engine, fake_rdma);
+
+    std::vector<uint8_t> buffer(kReqLen * kTasksPerBatch, 0x55);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+
+    std::vector<BatchID> batches;
+    batches.reserve(kNumBatches);
+    for (size_t b = 0; b < kNumBatches; ++b) {
+        BatchID batch = engine.allocateBatch(kTasksPerBatch);
+        ASSERT_NE(batch, (BatchID)0);
+        std::vector<Request> requests;
+        requests.reserve(kTasksPerBatch);
+        for (size_t t = 0; t < kTasksPerBatch; ++t) {
+            requests.push_back(
+                makeLocalWrite(buffer.data() + t * kReqLen, kReqLen));
+        }
+        ASSERT_TRUE(engine.submitTransfer(batch, requests).ok());
+        batches.push_back(batch);
+    }
+
+    EXPECT_EQ(fake_rdma->submit_calls.load(), static_cast<int>(kWindowOwners));
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), kTotalOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine),
+              kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine),
+              kTotalOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine),
+              kNumBatches);
+
+    // progressRuntimeQueue must poll only the 16 in-window owners, not all 2000.
+    const int status_calls_before = fake_rdma->status_calls.load();
+    ASSERT_TRUE(TransferEngineImplTestPeer::progressRuntimeQueue(engine).ok());
+    EXPECT_EQ(fake_rdma->status_calls.load() - status_calls_before,
+              static_cast<int>(kWindowOwners));
+
+    // cancelQueuedOwners on a middle batch cancels only its 100 queued owners
+    // and removes its bucket without affecting other batches.
+    ASSERT_TRUE(
+        TransferEngineImplTestPeer::cancelQueuedOwners(engine, batches[10])
+            .ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine),
+              kTotalOwners - kTasksPerBatch);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine),
+              kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine),
+              kTotalOwners - kTasksPerBatch);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine),
+              kNumBatches - 1);
+
+    // Cancel all remaining queued owners across all batches, then complete the
+    // 16 in-window owners of batches[0].
+    for (size_t b = 0; b < kNumBatches; ++b) {
+        ASSERT_TRUE(
+            TransferEngineImplTestPeer::cancelQueuedOwners(engine, batches[b])
+                .ok());
+    }
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine),
+              kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine),
+              kWindowOwners);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine), 1u);
+
+    allow_complete.store(true, std::memory_order_release);
+    ASSERT_TRUE(TransferEngineImplTestPeer::progressRuntimeQueue(engine).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::queuedOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::windowOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::dispatchingOwners(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerCount(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::batchQueuedOwnerBuckets(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::queueOutstandingOwners(engine), 0u);
+
+    for (BatchID batch : batches) {
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+    }
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
 }
 
 }  // namespace

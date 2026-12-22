@@ -169,6 +169,9 @@ class LocalTransferAdmissionQueue {
     Status resolveOwner(uint64_t batch_token, size_t public_task_id,
                         QueueOwnerId& owner_id) const;
 
+    Status getOwnerPublicStatus(QueueOwnerId owner_id,
+                                TransferStatusEnum& status) const;
+
     Status getPublicStatus(uint64_t batch_token, size_t public_task_id,
                            TransferStatusEnum& status) const;
 

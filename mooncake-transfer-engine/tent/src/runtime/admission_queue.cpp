@@ -498,11 +498,11 @@ Status LocalTransferAdmissionQueue::resolveOwner(uint64_t batch_token,
     return Status::OK();
 }
 
-Status LocalTransferAdmissionQueue::getPublicStatus(
-    uint64_t batch_token, size_t public_task_id,
-    TransferStatusEnum& status) const {
-    QueueOwnerId owner_id = 0;
-    CHECK_STATUS(resolveOwner(batch_token, public_task_id, owner_id));
+Status LocalTransferAdmissionQueue::getOwnerPublicStatus(
+    QueueOwnerId owner_id, TransferStatusEnum& status) const {
+    if (owner_id == 0) {
+        return Status::InvalidArgument("invalid queue owner id" LOC_MARK);
+    }
     auto owner_it = owners_.find(owner_id);
     if (owner_it == owners_.end()) {
         return Status::InternalError("queue owner mapping is stale" LOC_MARK);
@@ -517,6 +517,14 @@ Status LocalTransferAdmissionQueue::getPublicStatus(
             break;
     }
     return Status::OK();
+}
+
+Status LocalTransferAdmissionQueue::getPublicStatus(
+    uint64_t batch_token, size_t public_task_id,
+    TransferStatusEnum& status) const {
+    QueueOwnerId owner_id = 0;
+    CHECK_STATUS(resolveOwner(batch_token, public_task_id, owner_id));
+    return getOwnerPublicStatus(owner_id, status);
 }
 
 size_t LocalTransferAdmissionQueue::outstandingOwners() const {
