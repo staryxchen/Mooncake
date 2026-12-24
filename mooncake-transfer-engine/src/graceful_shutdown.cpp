@@ -56,7 +56,11 @@ class TransferEngineImplShutdownToken : public ShutdownToken {
         }
     }
 
-    void detach() override { impl_.reset(); }
+    bool detach() override {
+        const bool was_attached = !impl_.expired();
+        impl_.reset();
+        return was_attached;
+    }
 
    private:
     std::weak_ptr<TransferEngineImpl> impl_;

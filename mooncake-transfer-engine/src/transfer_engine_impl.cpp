@@ -651,6 +651,11 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 }
 
 int TransferEngineImpl::freeEngine() {
+    std::lock_guard<std::mutex> lock(free_mutex_);
+    if (!metadata_ && !multi_transports_) {
+        rpc_meta_entry_conflict_ = false;
+        return 0;
+    }
     if (metadata_) {
         if (rpc_meta_entry_conflict_) {
             LOG(WARNING) << "Preserving existing RPC metadata entry after a "

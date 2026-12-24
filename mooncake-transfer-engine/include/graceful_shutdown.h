@@ -27,7 +27,7 @@ class ShutdownToken {
 
     virtual void shutdown() = 0;
 
-    virtual void detach() = 0;
+    virtual bool detach() = 0;
 };
 
 void registerTokenForShutdown(std::shared_ptr<ShutdownToken> token);
