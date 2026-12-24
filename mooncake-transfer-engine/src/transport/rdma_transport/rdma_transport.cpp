@@ -987,7 +987,10 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         context_list_.size() > 0 && std::thread::hardware_concurrency() >= 4 &&
         length >= (size_t)4 * 1024 * 1024 * 1024;
 
-    auto runChunks = [&](const RegisteredPlan &plan, int &err) {
+    std::shared_ptr<RdmaRegistrationLease> active_lease;
+    auto runChunks = [&](const RegisteredPlan &plan,
+                         const std::shared_ptr<RdmaRegistrationLease> &lease,
+                         int &err) {
         err = 0;
         auto &chunks = plan.chunks;
         for (size_t ci = 0; ci < chunks.size(); ++ci) {
@@ -1151,6 +1154,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
 #ifdef ENABLE_MULTI_PROTOCOL
             buffer_desc.protocol = "rdma";
 #endif
+            buffer_desc.rdma_lease = lease;
             // Add to the LOCAL segment desc only (update_metadata=false); a
             // chunked buffer otherwise publishes to the metadata server once
             // PER CHUNK. The single publish happens below, after a successful
@@ -1189,8 +1193,12 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
                 }
                 claimLocked(plan);
             }
-            runChunks(plan, err);
-            if (err == 0) return;
+            auto attempt_lease = RdmaRegistrationLease::create();
+            runChunks(plan, attempt_lease, err);
+            if (err == 0) {
+                active_lease = std::move(attempt_lease);
+                return;
+            }
             if (hugetlb_backed) {
                 releaseClaimsLocked(plan.chunks.size());
                 recordOrphanBookkeepingLocked(plan);
@@ -1296,6 +1304,10 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // A successful registration supersedes any half-finished unregister of an
     // earlier registration at this address.
     clearPending((uint64_t)addr);
+    {
+        std::lock_guard<std::mutex> lock(registration_leases_mutex_);
+        registration_leases_[(uint64_t)addr] = std::move(active_lease);
+    }
     kfd_pin_anchor.held = false;
     return 0;
 }
@@ -1309,6 +1321,22 @@ void RdmaTransport::clearSkipRegistration(void *addr) {
 
 int RdmaTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
     return unregisterLocalMemoryInternal(addr, update_metadata, false, false);
+}
+
+void RdmaTransport::releaseSliceRegistrationLease(Slice *slice) {
+    if (!slice) return;
+    auto *lease = static_cast<RdmaRegistrationLease *>(slice->cleanup_arg);
+    slice->cleanup_arg = nullptr;
+    if (lease) lease->release();
+}
+
+bool RdmaTransport::acquireSliceRegistrationLease(
+    Slice *slice, RdmaRegistrationLease *lease) {
+    if (!slice || !lease) return true;
+    if (!lease->tryAcquire()) return false;
+    slice->cleanup_arg = lease;
+    slice->cleanup_callback = &RdmaTransport::releaseSliceRegistrationLease;
+    return true;
 }
 
 int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
@@ -1372,6 +1400,54 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
         }
     }
 #endif
+
+    // Drain in-flight slices that hold this MR before any ibv_dereg_mr. A busy
+    // buffer returns ERR_BATCH_BUSY without touching metadata or verbs so the
+    // caller can retry (#5481). Once verbs teardown begins, the draining gate
+    // stays closed even on partial dereg failure so new submits cannot post
+    // against partially-deregistered MRs.
+    const uint64_t lease_base = reinterpret_cast<uint64_t>(addr);
+    std::shared_ptr<RdmaRegistrationLease> lease;
+    {
+        std::lock_guard<std::mutex> lock(registration_leases_mutex_);
+        auto it = registration_leases_.find(lease_base);
+        if (it != registration_leases_.end()) {
+            lease = it->second;
+        }
+    }
+    if (lease) {
+        int busy = lease->drain(kUnregisterDrainTimeoutMs);
+        if (busy) {
+            LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
+                          "refusing deregister addr="
+                       << addr;
+            return busy;
+        }
+    }
+    struct LeaseDrainGuard {
+        RdmaTransport *self;
+        uint64_t base;
+        std::shared_ptr<RdmaRegistrationLease> lease;
+        bool verbs_touched = false;
+        bool completed = false;
+        void markCompleted() {
+            if (!lease || completed) return;
+            completed = true;
+            std::lock_guard<std::mutex> lock(self->registration_leases_mutex_);
+            auto it = self->registration_leases_.find(base);
+            if (it != self->registration_leases_.end() && it->second == lease) {
+                self->registration_leases_.erase(it);
+            }
+        }
+        ~LeaseDrainGuard() {
+            if (!lease || completed) return;
+            if (verbs_touched) {
+                lease->releaseDrainOwnership();
+            } else {
+                lease->abandonDrain();
+            }
+        }
+    } lease_guard{this, lease_base, lease};
 
     // Mooncake#2017: if this base buffer was split into chunks at registration,
     // unregister each chunk's MR + metadata entry (unregisterLocalMemory only
@@ -1437,6 +1513,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                 use_parallel_unreg = context_list_.size() > 1;
         }
         int mr_err = 0;
+        lease_guard.verbs_touched = true;
         if (use_parallel_unreg) {
             std::vector<std::thread> threads;
             threads.reserve(context_list_.size());
@@ -1465,7 +1542,10 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                     }
                 }
         }
-        if (!mr_err) releaseKfdPinAnchor(addr);
+        if (!mr_err) {
+            releaseKfdPinAnchor(addr);
+            lease_guard.markCompleted();
+        }
         if (!first_err) first_err = mr_err;
 
         // The chunk addresses are the MR bases (a chunked registration is
@@ -1553,6 +1633,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
     void *mr_addr = widened ? reinterpret_cast<void *>(widened_base) : addr;
 
     int dereg_err = 0;
+    lease_guard.verbs_touched = true;
     if (use_parallel_unreg) {
         std::vector<std::thread> unreg_threads;
         unreg_threads.reserve(context_list_.size());
@@ -1587,6 +1668,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
         return dereg_err;
     }
     releaseKfdPinAnchor(addr);
+    lease_guard.markCompleted();
 
     {
         // Every MR is gone at this point, so the registry entries describing
@@ -2264,11 +2346,21 @@ Status RdmaTransport::submitTransferTask(
                                                    std::to_string(device_id) +
                                                    " is not active");
                 }
-                slice->rdma.source_lkey =
-                    local_segment_desc->buffers[buffer_id].lkey[device_id];
+                const auto &local_buffer =
+                    local_segment_desc->buffers[buffer_id];
+                slice->rdma.source_lkey = local_buffer.lkey[device_id];
+                if (!acquireSliceRegistrationLease(
+                        slice, local_buffer.rdma_lease.get())) {
+                    fail_task_and_cleanup(task, slice, current_task_index);
+                    LOG(ERROR) << "unregisterLocalMemory in progress; refusing "
+                                  "submit for buffer still draining addr="
+                               << slice->source_addr;
+                    return Status::BatchBusy(
+                        "RdmaTransport: local MR is draining for unregister");
+                }
                 if (globalConfig().log_rdma_slice_affinity) {
                     slice->source_location = resolveBufferLocation(
-                        local_segment_desc->buffers[buffer_id],
+                        local_buffer,
                         reinterpret_cast<uint64_t>(slice->source_addr));
                 }
                 auto &dev_bucket =

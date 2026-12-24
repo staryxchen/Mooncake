@@ -57,6 +57,8 @@ enum class GetResult {
 
 #define P2PHANDSHAKE "P2PHANDSHAKE"
 
+class RdmaRegistrationLease;
+
 class TransferMetadata {
    public:
     struct DeviceDesc {
@@ -92,8 +94,20 @@ class TransferMetadata {
         uint64_t offset{0};    // for cxl
         std::vector<std::string> tseg;      // for ub/urma
         std::vector<uint32_t> l_seg_index;  // for ub/urma
+        // Local-only RDMA registration lease used to drain in-flight slices
+        // before ibv_dereg_mr. Not serialized and excluded from operator==.
+        std::shared_ptr<RdmaRegistrationLease> rdma_lease;
 
-        bool operator==(const BufferDesc &other) const = default;
+        bool operator==(const BufferDesc &other) const {
+            return name == other.name && addr == other.addr &&
+                   length == other.length && device_id == other.device_id &&
+#ifdef ENABLE_MULTI_PROTOCOL
+                   protocol == other.protocol &&
+#endif
+                   lkey == other.lkey && rkey == other.rkey &&
+                   shm_name == other.shm_name && offset == other.offset &&
+                   tseg == other.tseg && l_seg_index == other.l_seg_index;
+        }
     };
 
     struct NVMeoFBufferDesc {

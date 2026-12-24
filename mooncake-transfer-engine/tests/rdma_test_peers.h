@@ -91,6 +91,20 @@ class RdmaTransportTestPeer {
         std::lock_guard<std::mutex> lock(transport.hugetlb_registry_mutex_);
         return transport.hugetlb_registered_regions_.contains(base);
     }
+
+    static std::shared_ptr<RdmaRegistrationLease> findRegistrationLease(
+        RdmaTransport &transport, void *addr) {
+        std::lock_guard<std::mutex> lock(transport.registration_leases_mutex_);
+        auto it = transport.registration_leases_.find(
+            reinterpret_cast<uint64_t>(addr));
+        return it == transport.registration_leases_.end() ? nullptr
+                                                          : it->second;
+    }
+
+    static bool acquireSliceLease(Transport::Slice *slice,
+                                  RdmaRegistrationLease *lease) {
+        return RdmaTransport::acquireSliceRegistrationLease(slice, lease);
+    }
 };
 
 class RdmaContextTestPeer {
