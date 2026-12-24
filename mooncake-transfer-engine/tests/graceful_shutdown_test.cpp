@@ -43,12 +43,6 @@ class TransferEngineImplTestPeer {
         std::lock_guard<std::mutex> lock(engine.free_mutex_);
         return engine.shutdown_token_;
     }
-
-    static std::shared_ptr<TransferEngineImpl> implementation(
-        TransferEngine& engine) {
-        std::lock_guard<std::mutex> lock(engine.free_mutex_);
-        return engine.impl_;
-    }
 };
 }  // namespace mooncake
 
@@ -299,13 +293,38 @@ TEST(GracefulShutdownTest, ReentrantDetachFromShutdownDoesNotDeadlock) {
     auto token = TransferEngineImplTestPeer::shutdownToken(*engine);
     ASSERT_NE(token, nullptr);
 
-    // shutdown() calls engine->freeEngine(), which calls token->detach() on
-    // the same thread. This must complete without self-deadlock and remain
-    // idempotent across subsequent calls and destruction.
+    // shutdown() releases engine resources directly without re-entering
+    // token->detach(), and subsequent shutdown()/freeEngine()/destructor calls
+    // must remain idempotent without deadlocking.
     token->shutdown();
     token->shutdown();
     EXPECT_EQ(engine->freeEngine(), 0);
     engine.reset();
+}
+
+TEST(GracefulShutdownTest, MoveAfterShutdownDoesNotRegisterNewToken) {
+    auto source = std::make_unique<TransferEngine>(false);
+    source->enableGracefulShutdown();
+    auto token = TransferEngineImplTestPeer::shutdownToken(*source);
+    ASSERT_NE(token, nullptr);
+
+    token->shutdown();
+
+    TransferEngine moved_constructed(std::move(*source));
+    EXPECT_EQ(TransferEngineImplTestPeer::shutdownToken(moved_constructed),
+              nullptr);
+    source.reset();
+
+    auto source2 = std::make_unique<TransferEngine>(false);
+    source2->enableGracefulShutdown();
+    auto token2 = TransferEngineImplTestPeer::shutdownToken(*source2);
+    ASSERT_NE(token2, nullptr);
+    token2->shutdown();
+
+    auto target = std::make_unique<TransferEngine>(false);
+    target->enableGracefulShutdown();
+    *target = std::move(*source2);
+    EXPECT_EQ(TransferEngineImplTestPeer::shutdownToken(*target), nullptr);
 }
 
 TEST(GracefulShutdownTest, ConcurrentShutdownAndDestruction) {

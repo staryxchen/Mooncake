@@ -51,6 +51,8 @@ bool hasProducerEvent(const Requests& entries) {
     return false;
 }
 
+}  // namespace
+
 class TransferEngineShutdownToken : public ShutdownToken {
    public:
     explicit TransferEngineShutdownToken(TransferEngine* engine)
@@ -64,7 +66,6 @@ class TransferEngineShutdownToken : public ShutdownToken {
             engine_ = nullptr;
             if (!engine) return;
             shutdown_in_progress_ = true;
-            shutdown_thread_id_ = std::this_thread::get_id();
         }
         struct ShutdownGuard {
             TransferEngineShutdownToken* self;
@@ -72,27 +73,19 @@ class TransferEngineShutdownToken : public ShutdownToken {
                 {
                     std::lock_guard<std::mutex> lock(self->mutex_);
                     self->shutdown_in_progress_ = false;
-                    self->shutdown_thread_id_ = std::thread::id{};
                 }
                 self->cv_.notify_all();
             }
         } guard{this};
-        engine->freeEngine();
+        engine->freeEngineResources();
     }
 
-    void detach() override {
+    bool detach() override {
         std::unique_lock<std::mutex> lock(mutex_);
+        const bool was_attached = (engine_ != nullptr);
         engine_ = nullptr;
-        if (shutdown_in_progress_ &&
-            shutdown_thread_id_ != std::this_thread::get_id()) {
-            cv_.wait(lock, [this] { return !shutdown_in_progress_; });
-        }
-    }
-
-    bool isShuttingDownOnCurrentThread() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return shutdown_in_progress_ &&
-               shutdown_thread_id_ == std::this_thread::get_id();
+        cv_.wait(lock, [this] { return !shutdown_in_progress_; });
+        return was_attached;
     }
 
    private:
@@ -100,26 +93,15 @@ class TransferEngineShutdownToken : public ShutdownToken {
     std::condition_variable cv_;
     TransferEngine* engine_;
     bool shutdown_in_progress_{false};
-    std::thread::id shutdown_thread_id_{};
 };
+
+namespace {
 
 std::shared_ptr<ShutdownToken> registerTransferEngineShutdownToken(
     TransferEngine* engine) {
     auto token = std::make_shared<TransferEngineShutdownToken>(engine);
     registerTokenForShutdown(token);
     return token;
-}
-
-bool detachShutdownToken(const std::shared_ptr<ShutdownToken>& token) {
-    if (!token) return false;
-    bool shutting_down_on_this_thread = false;
-    if (auto* te_token =
-            dynamic_cast<TransferEngineShutdownToken*>(token.get())) {
-        shutting_down_on_this_thread =
-            te_token->isShuttingDownOnCurrentThread();
-    }
-    token->detach();
-    return shutting_down_on_this_thread;
 }
 
 }  // namespace
@@ -146,11 +128,10 @@ TransferEngine::TransferEngine(TransferEngine&& other) noexcept {
         std::lock_guard<std::mutex> lock(other.free_mutex_);
         other_token = other.shutdown_token_;
     }
-    const bool shutdown_enabled = static_cast<bool>(other_token);
-    detachShutdownToken(other_token);
+    const bool shutdown_enabled = other_token && other_token->detach();
 
     {
-        std::lock_guard<std::mutex> lock(other.free_mutex_);
+        std::scoped_lock lock(free_mutex_, other.free_mutex_);
         if (other.shutdown_token_ == other_token) {
             other.shutdown_token_.reset();
         }
@@ -160,10 +141,12 @@ TransferEngine::TransferEngine(TransferEngine&& other) noexcept {
         tent_device_filter_ = std::move(other.tent_device_filter_);
         metadata_conn_string_ = std::move(other.metadata_conn_string_);
         use_tent_ = other.use_tent_;
+        if (shutdown_enabled) {
+            shutdown_token_ = registerTransferEngineShutdownToken(this);
+        }
     }
 
     if (shutdown_enabled) {
-        shutdown_token_ = registerTransferEngineShutdownToken(this);
         installGracefulShutdownHandlers();
     }
 }
@@ -177,8 +160,7 @@ TransferEngine& TransferEngine::operator=(TransferEngine&& other) noexcept {
         std::lock_guard<std::mutex> lock(other.free_mutex_);
         other_token = other.shutdown_token_;
     }
-    const bool shutdown_enabled = static_cast<bool>(other_token);
-    detachShutdownToken(other_token);
+    const bool shutdown_enabled = other_token && other_token->detach();
 
     {
         std::scoped_lock lock(free_mutex_, other.free_mutex_);
@@ -228,15 +210,21 @@ int TransferEngine::freeEngine() {
         std::lock_guard<std::mutex> lock(free_mutex_);
         token = shutdown_token_;
     }
-    const bool shutting_down_on_this_thread = detachShutdownToken(token);
+    if (token) {
+        token->detach();
+        std::lock_guard<std::mutex> lock(free_mutex_);
+        if (shutdown_token_ == token) {
+            shutdown_token_.reset();
+        }
+    }
+    return freeEngineResources();
+}
 
+int TransferEngine::freeEngineResources() {
     std::shared_ptr<BatchSubmitExecutor> executor;
     std::shared_ptr<TransferEngineImpl> impl;
     {
         std::lock_guard<std::mutex> lock(free_mutex_);
-        if (!shutting_down_on_this_thread && shutdown_token_ == token) {
-            shutdown_token_.reset();
-        }
         metadata_conn_string_.clear();
         executor = std::move(batch_submit_executor_);
         impl = std::move(impl_);
@@ -686,8 +674,7 @@ TransferEngine::TransferEngine(TransferEngine&& other) noexcept {
         std::lock_guard<std::mutex> lock(other.free_mutex_);
         other_token = other.shutdown_token_;
     }
-    const bool shutdown_enabled = static_cast<bool>(other_token);
-    detachShutdownToken(other_token);
+    const bool shutdown_enabled = other_token && other_token->detach();
 
     {
         std::lock_guard<std::mutex> compat_lock(
@@ -696,7 +683,7 @@ TransferEngine::TransferEngine(TransferEngine&& other) noexcept {
     }
 
     {
-        std::lock_guard<std::mutex> lock(other.free_mutex_);
+        std::scoped_lock lock(free_mutex_, other.free_mutex_);
         if (other.shutdown_token_ == other_token) {
             other.shutdown_token_.reset();
         }
@@ -706,10 +693,12 @@ TransferEngine::TransferEngine(TransferEngine&& other) noexcept {
         tent_device_filter_ = std::move(other.tent_device_filter_);
         metadata_conn_string_ = std::move(other.metadata_conn_string_);
         use_tent_ = other.use_tent_;
+        if (shutdown_enabled) {
+            shutdown_token_ = registerTransferEngineShutdownToken(this);
+        }
     }
 
     if (shutdown_enabled) {
-        shutdown_token_ = registerTransferEngineShutdownToken(this);
         installGracefulShutdownHandlers();
     }
 }
@@ -723,8 +712,7 @@ TransferEngine& TransferEngine::operator=(TransferEngine&& other) noexcept {
         std::lock_guard<std::mutex> lock(other.free_mutex_);
         other_token = other.shutdown_token_;
     }
-    const bool shutdown_enabled = static_cast<bool>(other_token);
-    detachShutdownToken(other_token);
+    const bool shutdown_enabled = other_token && other_token->detach();
 
     {
         std::scoped_lock compat_lock(tent_compat_transport_mutex_,
@@ -877,17 +865,24 @@ int TransferEngine::freeEngine() {
         std::lock_guard<std::mutex> lock(free_mutex_);
         token = shutdown_token_;
     }
-    const bool shutting_down_on_this_thread = detachShutdownToken(token);
+    if (token) {
+        token->detach();
+        std::lock_guard<std::mutex> lock(free_mutex_);
+        if (shutdown_token_ == token) {
+            shutdown_token_.reset();
+        }
+    }
+    return freeEngineResources();
+}
 
+int TransferEngine::freeEngineResources() {
     std::shared_ptr<BatchSubmitExecutor> executor;
     std::shared_ptr<TransferEngineImpl> impl;
     std::shared_ptr<mooncake::tent::TransferEngine> impl_tent;
+    std::unique_ptr<Transport> compat_transport;
     bool use_tent = false;
     {
         std::lock_guard<std::mutex> lock(free_mutex_);
-        if (!shutting_down_on_this_thread && shutdown_token_ == token) {
-            shutdown_token_.reset();
-        }
         metadata_conn_string_.clear();
         executor = std::move(batch_submit_executor_);
         use_tent = use_tent_;
@@ -897,11 +892,12 @@ int TransferEngine::freeEngine() {
             impl_tent = std::move(impl_tent_);
         }
     }
-    if (executor) executor->shutdown();
     {
         std::lock_guard<std::mutex> lock(tent_compat_transport_mutex_);
-        tent_compat_transport_.reset();
+        compat_transport = std::move(tent_compat_transport_);
     }
+    if (executor) executor->shutdown();
+    compat_transport.reset();
     if (!use_tent && impl) {
         if (impl.use_count() == 1) impl->freeEngine();
     }

@@ -34,6 +34,7 @@
 
 namespace mooncake {
 class ShutdownToken;
+class TransferEngineShutdownToken;
 class TransferEngineImpl;
 class BatchSubmitExecutor;
 struct BatchTransferInfo;
@@ -459,6 +460,8 @@ class TransferEngine {
     Status submitScatterTransfer(BatchID batch_id,
                                  const std::vector<TransferRequest>& entries);
 
+    int freeEngineResources();
+
     std::shared_ptr<mooncake::tent::Config> buildTentConfig(
         const std::string& metadata_conn_string,
         const std::string& local_server_name) const;
@@ -476,6 +479,7 @@ class TransferEngine {
     std::vector<std::string> tent_device_filter_;
     std::string metadata_conn_string_;
     bool use_tent_{false};
+    friend class TransferEngineShutdownToken;
     friend class TransferEngineImplTestPeer;
 };
 }  // namespace mooncake
