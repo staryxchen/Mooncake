@@ -100,6 +100,19 @@ size_t selectDciIndex(RdmaDcDciSelection policy,
     return std::hash<std::string>{}(peer_nic_path) % num_dci;
 }
 
+uint8_t resolveDcInitRdAtomicDepth(int requested, uint64_t device_dc_max,
+                                   int fallback_qp_init_rd_atom) {
+    int depth = 1;
+    if (device_dc_max == 0) {
+        depth = fallback_qp_init_rd_atom;
+    } else {
+        const int dc_cap =
+            static_cast<int>(std::min<uint64_t>(device_dc_max, 255ULL));
+        depth = resolveRdAtomicDepth(requested, dc_cap);
+    }
+    return static_cast<uint8_t>(std::clamp(depth, 1, 255));
+}
+
 size_t planDciBatchStriping(RdmaDcDciSelection policy,
                             const std::pair<size_t, int> *available_dcis,
                             size_t available_count, size_t requested,
@@ -652,6 +665,7 @@ struct RdmaDcContext::Impl {
         ibv_qp_ex *qpx{nullptr};
         mlx5dv_qp_ex *mqpx{nullptr};
         uint32_t qp_num{0};
+        size_t global_dci_idx{0};
         std::atomic<int> wr_depth{0};
     };
 
@@ -679,7 +693,8 @@ ibv_mtu effectiveDcMtu(const RdmaContext &context) {
     return mtu;
 }
 
-int transitionDciToRts(RdmaContext &context, ibv_qp *qp, size_t dci_idx) {
+int transitionDciToRts(RdmaContext &context, ibv_qp *qp, size_t global_dci_idx,
+                       uint8_t max_rd_atomic) {
     if (!qp) return ERR_INVALID_ARGUMENT;
 
     ibv_qp_attr attr = {};
@@ -738,7 +753,7 @@ int transitionDciToRts(RdmaContext &context, ibv_qp *qp, size_t dci_idx) {
     attr.retry_cnt = kDcRetryCount;
     attr.rnr_retry = kDcRnrRetryCount;
     attr.sq_psn = 0;
-    attr.max_rd_atomic = static_cast<uint8_t>(context.maxQpInitRdAtom());
+    attr.max_rd_atomic = max_rd_atomic;
     ret = ibv_modify_qp(qp, &attr,
                         IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                             IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
@@ -751,16 +766,31 @@ int transitionDciToRts(RdmaContext &context, ibv_qp *qp, size_t dci_idx) {
     }
 
     if (globalConfig().mlx5_qp_lag_port_balance) {
-        const uint8_t n = context.numLagPorts();
-        if (n > 1) {
-            const uint8_t target_port = static_cast<uint8_t>((dci_idx % n) + 1);
+        const uint8_t target_port =
+            selectDciLagPort(global_dci_idx, context.numLagPorts());
+        if (target_port > 0) {
             const int lag_ret = mlx5dv_modify_qp_lag_port(qp, target_port);
             if (lag_ret) {
                 LOG_FIRST_N(WARNING, 4)
-                    << "[RDMA DC] mlx5dv_modify_qp_lag_port failed (dci_idx="
-                    << dci_idx
+                    << "[RDMA DC] mlx5dv_modify_qp_lag_port failed "
+                       "(global_dci_idx="
+                    << global_dci_idx
                     << ", target_port=" << static_cast<int>(target_port)
                     << "): " << strerror(lag_ret);
+            } else if (VLOG_IS_ON(1)) {
+                uint8_t cfg = 0, active = 0;
+                const int q_ret = mlx5dv_query_qp_lag_port(qp, &cfg, &active);
+                if (q_ret == 0) {
+                    VLOG(1) << "[RDMA DC] DCI[" << global_dci_idx
+                            << "] qpn=" << qp->qp_num
+                            << " lag_port cfg=" << static_cast<int>(cfg)
+                            << " active=" << static_cast<int>(active);
+                } else {
+                    LOG_FIRST_N(WARNING, 4)
+                        << "[RDMA DC] mlx5dv_query_qp_lag_port failed "
+                           "(global_dci_idx="
+                        << global_dci_idx << "): " << strerror(q_ret);
+                }
             }
         }
     }
@@ -823,10 +853,6 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
         return ERR_INVALID_ARGUMENT;
     }
 
-    dc_key_ = generateRandomDcKey();
-    impl_->max_wr_depth = static_cast<int>(globalConfig().max_wr);
-    impl_->recovery_table.reset(num_workers, num_dci_per_worker);
-
     const auto gid_snap = context_.gidSelection();
     ibv_gid local_gid = {};
     if (gid_snap.gid_index < 0 || parseRdmaGidString(gid_snap.gid, local_gid)) {
@@ -835,6 +861,48 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
                    << ": gid_index=" << gid_snap.gid_index
                    << ", gid=" << gid_snap.gid;
         return ERR_CONTEXT;
+    }
+
+    if (!globalConfig().mlx5_qp_udp_sports.empty()) {
+        LOG(WARNING) << "RDMA DC mode ignores MC_MLX5_QP_UDP_SPORTS on "
+                     << context_.deviceName()
+                     << ": mlx5dv_modify_qp_udp_sport only supports RC/UC QPs";
+    }
+
+    dc_key_ = generateRandomDcKey();
+    impl_->max_wr_depth = static_cast<int>(globalConfig().max_wr);
+    impl_->recovery_table.reset(num_workers, num_dci_per_worker);
+
+    uint64_t device_dc_rd_atom = 0;
+    uint64_t device_dc_init_rd_atom = 0;
+#ifdef MOONCAKE_HAVE_MLX5_MAX_DC_RD_ATOM
+    {
+        // Note: despite the swapped comments in man mlx5dv_query_device,
+        // Linux mlx5_ib validate_rd_atomic() checks DCI IB_QP_MAX_QP_RD_ATOMIC
+        // (attr.max_rd_atomic) against 1 << log_max_ra_res_dc, which libmlx5
+        // exposes as mlx5dv_context::max_dc_init_rd_atom (matching RC's
+        // ibv_device_attr::max_qp_init_rd_atom).
+        mlx5dv_context dv_ctx = {};
+        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_MAX_DC_RD_ATOM;
+        if (mlx5dv_query_device(context_.context(), &dv_ctx) == 0 &&
+            (dv_ctx.comp_mask & MLX5DV_CONTEXT_MASK_MAX_DC_RD_ATOM)) {
+            device_dc_rd_atom = dv_ctx.max_dc_rd_atom;
+            device_dc_init_rd_atom = dv_ctx.max_dc_init_rd_atom;
+        }
+    }
+#endif
+    max_rd_atomic_ = resolveDcInitRdAtomicDepth(globalConfig().max_rd_atomic,
+                                                device_dc_init_rd_atom,
+                                                context_.maxQpInitRdAtom());
+    if (globalConfig().max_rd_atomic > 0 ||
+        (device_dc_init_rd_atom > 0 &&
+         static_cast<int>(max_rd_atomic_) != context_.maxQpInitRdAtom())) {
+        LOG(INFO) << "RDMA DC RD-atomic depth on " << context_.deviceName()
+                  << ": max_rd_atomic=" << static_cast<int>(max_rd_atomic_)
+                  << " (MC_MAX_RD_ATOMIC=" << globalConfig().max_rd_atomic
+                  << ", max_dc_init_rd_atom=" << device_dc_init_rd_atom
+                  << ", max_dc_rd_atom=" << device_dc_rd_atom
+                  << ", rc_fallback=" << context_.maxQpInitRdAtom() << ")";
     }
 
     const int dct_ret = refreshLocalDct(gid_snap.gid_index, local_gid);
@@ -948,8 +1016,10 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
                 return ERR_NOT_IMPLEMENTED;
             }
             slot->qp_num = slot->qp.get()->qp_num;
+            slot->global_dci_idx = globalDciIndex(w, num_dci_per_worker, d);
 
-            const int rts_ret = transitionDciToRts(context_, slot->qp.get(), d);
+            const int rts_ret = transitionDciToRts(
+                context_, slot->qp.get(), slot->global_dci_idx, max_rd_atomic_);
             if (rts_ret != 0) {
                 slot.reset();
                 deconstruct();
@@ -966,6 +1036,7 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
 
 int RdmaDcContext::deconstruct() {
     initialized_.store(false, std::memory_order_release);
+    max_rd_atomic_ = 0;
     dct_recovery_.reset();
     dct_recovery_pending_.store(false, std::memory_order_release);
     int ret = 0;
@@ -1469,7 +1540,8 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
                 return ERR_INVALID_ARGUMENT;
             }
             return transitionDciToRts(context_, worker->dcis[dci_idx]->qp.get(),
-                                      dci_idx);
+                                      worker->dcis[dci_idx]->global_dci_idx,
+                                      max_rd_atomic_);
         });
 
     for (size_t d = 0; d < tracked_dcis; ++d) {
@@ -1602,6 +1674,7 @@ int RdmaDcContext::construct(int, size_t) {
 
 int RdmaDcContext::deconstruct() {
     initialized_.store(false, std::memory_order_release);
+    max_rd_atomic_ = 0;
     dct_num_.store(0, std::memory_order_release);
     return 0;
 }

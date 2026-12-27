@@ -69,6 +69,32 @@ size_t selectDciIndex(RdmaDcDciSelection policy,
                       const std::string &peer_nic_path, size_t num_dci,
                       uint64_t &rr_counter);
 
+// Computes a context-wide DCI ordinal across all transfer workers so LAG port
+// pinning spreads DCIs evenly across the entire RNIC even when each worker
+// owns one or an odd number of DCIs.
+inline size_t globalDciIndex(int worker_id, size_t num_dci_per_worker,
+                             size_t dci_idx) {
+    return worker_id > 0
+               ? static_cast<size_t>(worker_id) * num_dci_per_worker + dci_idx
+               : dci_idx;
+}
+
+// Returns the 1-based LAG port for a DCI, or 0 when LAG balancing does not
+// apply (num_lag_ports <= 1).
+inline uint8_t selectDciLagPort(size_t global_dci_idx, uint8_t num_lag_ports) {
+    if (num_lag_ports <= 1) return 0;
+    return static_cast<uint8_t>((global_dci_idx % num_lag_ports) + 1);
+}
+
+// Resolves a DCI's initiator RDMA READ/atomic depth (ibv_qp_attr.max_rd_atomic)
+// from an operator request (MC_MAX_RD_ATOMIC), the HCA's DC initiator limit
+// (mlx5dv_context::max_dc_init_rd_atom, i.e., 1 << log_max_ra_res_dc checked by
+// mlx5_ib validate_rd_atomic() for IB_QP_MAX_QP_RD_ATOMIC; 0 if unavailable),
+// and the RC fallback depth from RdmaContext::maxQpInitRdAtom(). Clamped to
+// [1, 255].
+uint8_t resolveDcInitRdAtomicDepth(int requested, uint64_t device_dc_max,
+                                   int fallback_qp_init_rd_atom);
+
 inline constexpr size_t kMaxDciPerWorker = 64;
 inline constexpr size_t kDefaultMaxPeerCacheEntries = 4096;
 
@@ -512,6 +538,7 @@ class RdmaDcContext {
     }
     uint32_t dctNum() const { return dct_num_.load(std::memory_order_acquire); }
     uint64_t dcKey() const { return dc_key_; }
+    uint8_t maxRdAtomic() const { return max_rd_atomic_; }
     size_t getTotalQPNumber() const;
 
     int submitPostSend(int worker_id, const std::string &peer_nic_path,
@@ -546,6 +573,7 @@ class RdmaDcContext {
     std::atomic<bool> initialized_{false};
     std::atomic<uint32_t> dct_num_{0};
     uint64_t dc_key_{0};
+    uint8_t max_rd_atomic_{0};
     std::atomic<uint64_t> peer_cache_generation_{0};
     // Monitor-thread owned while workers run; cleared in deconstruct().
     DctRecoveryController dct_recovery_;

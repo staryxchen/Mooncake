@@ -486,6 +486,62 @@ TEST(RdmaDcUnitTest, SelectDciIndexModes) {
     EXPECT_EQ(selectDciIndex(RdmaDcDciSelection::ROUND_ROBIN, "x", 0, rr), 0u);
 }
 
+TEST(RdmaDcUnitTest, GlobalDciIndexAndLagPortSelection) {
+    // No-op when device is not in LAG mode.
+    EXPECT_EQ(selectDciLagPort(0, 0), 0u);
+    EXPECT_EQ(selectDciLagPort(3, 1), 0u);
+
+    // 2 workers x 1 DCI on a 2-port LAG must spread across both ports instead
+    // of pinning every worker's dci_idx=0 to port 1.
+    EXPECT_EQ(globalDciIndex(0, 1, 0), 0u);
+    EXPECT_EQ(globalDciIndex(1, 1, 0), 1u);
+    EXPECT_EQ(selectDciLagPort(globalDciIndex(0, 1, 0), 2), 1u);
+    EXPECT_EQ(selectDciLagPort(globalDciIndex(1, 1, 0), 2), 2u);
+
+    // 2 workers x 3 DCIs on a 2-port LAG balances 3 DCIs per port.
+    std::vector<uint8_t> ports;
+    for (int w = 0; w < 2; ++w) {
+        for (size_t d = 0; d < 3; ++d) {
+            ports.push_back(selectDciLagPort(globalDciIndex(w, 3, d), 2));
+        }
+    }
+    EXPECT_EQ(ports, (std::vector<uint8_t>{1, 2, 1, 2, 1, 2}));
+
+    // 4-port LAG and uint8_t boundary (255 ports) + edge inputs.
+    EXPECT_EQ(selectDciLagPort(globalDciIndex(1, 3, 2), 4), 2u);
+    EXPECT_EQ(selectDciLagPort(254, 255), 255u);
+    EXPECT_EQ(selectDciLagPort(255, 255), 1u);
+    EXPECT_EQ(globalDciIndex(-1, 4, 2), 2u);
+    EXPECT_EQ(globalDciIndex(2, 0, 1), 1u);
+}
+
+TEST(RdmaDcUnitTest, ResolveDcInitRdAtomicDepth) {
+    // When DC-specific capability is unavailable (0), fall back to RC depth
+    // clamped into uint8_t range [1, 255].
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, 0, 16), 16u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(32, 0, 12), 12u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, 0, 0), 1u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, 0, -5), 1u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, 0, 300), 255u);
+
+    // Unset or negative MC_MAX_RD_ATOMIC: clamp to min(device_dc_max, 16).
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, 1, 16), 1u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, 16, 16), 16u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, 8, 16), 8u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, 32, 16), 16u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(-1, 32, 16), 16u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(-1, 8, 16), 8u);
+
+    // Explicit MC_MAX_RD_ATOMIC: honor up to device_dc_max (even when higher
+    // than the RC fallback) and clamp 64-bit capability safely to uint8_t 255.
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(32, 64, 16), 32u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(64, 32, 16), 32u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(4, 16, 16), 4u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(300, 512, 16), 255u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(255, UINT64_MAX, 16), 255u);
+    EXPECT_EQ(resolveDcInitRdAtomicDepth(0, UINT64_MAX, 16), 16u);
+}
+
 TEST(RdmaDcUnitTest, PeerCacheDeferredAhDestructionAndGenerationInvalidation) {
     uintptr_t next_id = 100;
     std::vector<uintptr_t> created_ids;
@@ -1408,6 +1464,7 @@ TEST(RdmaDcHardwareTest, LoopbackWriteAndRead) {
     ASSERT_TRUE(ctx->dcEnabled());
     ASSERT_NE(ctx->dctNum(), 0u);
     EXPECT_NE(ctx->dcKey(), 0u);
+    EXPECT_GE(ctx->dcContext()->maxRdAtomic(), 1u);
 
     auto local_desc =
         engine->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);

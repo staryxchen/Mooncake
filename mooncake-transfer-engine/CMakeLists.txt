@@ -100,9 +100,15 @@ if(USE_MLX5DV)
           &mlx5dv_create_qp;
       struct mlx5dv_qp_ex *(*qp_ex_fn)(struct ibv_qp_ex *) =
           &mlx5dv_qp_ex_from_ibv_qp_ex;
+      int (*lag_mod_fn)(struct ibv_qp *, uint8_t) =
+          &mlx5dv_modify_qp_lag_port;
+      int (*lag_qry_fn)(struct ibv_qp *, uint8_t *, uint8_t *) =
+          &mlx5dv_query_qp_lag_port;
       (void)dv_attr;
       (void)create_fn;
       (void)qp_ex_fn;
+      (void)lag_mod_fn;
+      (void)lag_qry_fn;
       volatile int never = 0;
       if (never) {
         struct ibv_qp_ex *qpx = ibv_qp_to_qp_ex(nullptr);
@@ -113,13 +119,29 @@ if(USE_MLX5DV)
     }
   "
     MOONCAKE_HAVE_MLX5_DC)
+  if(MOONCAKE_HAVE_MLX5_DC)
+    check_cxx_source_compiles(
+      "
+      #include <infiniband/verbs.h>
+      #include <infiniband/mlx5dv.h>
+      int main() {
+        struct mlx5dv_context dv_ctx = {};
+        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_MAX_DC_RD_ATOM;
+        return (int)(dv_ctx.max_dc_rd_atom + dv_ctx.max_dc_init_rd_atom);
+      }
+    "
+      MOONCAKE_HAVE_MLX5_MAX_DC_RD_ATOM)
+  endif()
   set(CMAKE_REQUIRED_INCLUDES "${_MOONCAKE_SAVED_REQUIRED_INCLUDES}")
   set(CMAKE_REQUIRED_LIBRARIES "${_MOONCAKE_SAVED_REQUIRED_LIBRARIES}")
   if(NOT MOONCAKE_HAVE_MLX5_DC)
     message(
       FATAL_ERROR
-        "USE_MLX5DV=ON requires rdma-core mlx5dv DC support (MLX5DV_DCTYPE_DCI, MLX5DV_DCTYPE_DCT, MLX5DV_QP_CREATE_DISABLE_SCATTER_TO_CQE, mlx5dv_create_qp, mlx5dv_qp_ex_from_ibv_qp_ex, mlx5dv_wr_set_dc_addr, libmlx5, and libibverbs)."
+        "USE_MLX5DV=ON requires rdma-core mlx5dv DC and LAG support (MLX5DV_DCTYPE_DCI, MLX5DV_DCTYPE_DCT, MLX5DV_QP_CREATE_DISABLE_SCATTER_TO_CQE, mlx5dv_create_qp, mlx5dv_qp_ex_from_ibv_qp_ex, mlx5dv_wr_set_dc_addr, mlx5dv_modify_qp_lag_port, mlx5dv_query_qp_lag_port, libmlx5, and libibverbs)."
     )
+  endif()
+  if(MOONCAKE_HAVE_MLX5_MAX_DC_RD_ATOM)
+    add_compile_definitions(MOONCAKE_HAVE_MLX5_MAX_DC_RD_ATOM)
   endif()
 endif()
 
