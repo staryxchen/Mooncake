@@ -71,6 +71,107 @@ size_t selectDciIndex(RdmaDcDciSelection policy,
 
 inline constexpr size_t kMaxDciPerWorker = 64;
 inline constexpr size_t kDefaultMaxPeerCacheEntries = 4096;
+inline constexpr uint8_t kDefaultAutoDciStreamsLog = 4;  // 16 streams
+inline constexpr uint8_t kMaxDciStreamsLog = 8;          // up to 256 streams
+inline constexpr size_t kMaxDciStreams = size_t{1} << kMaxDciStreamsLog;
+
+struct DciStreamConfig {
+    bool enabled{false};
+    uint8_t log_num_concurrent{0};
+    uint8_t log_num_errored{0};
+    uint16_t num_streams{1};
+};
+
+// Computes the effective DCI multi-stream configuration from user request
+// (0 = auto up to 1 << kDefaultAutoDciStreamsLog, 1 = disabled/single-stream,
+// >=2 = requested count rounded down to power of two) and hardware capability
+// limits reported by mlx5dv_query_device.
+DciStreamConfig resolveDciStreamConfig(size_t requested_streams,
+                                       uint8_t hw_max_log_concurrent,
+                                       uint8_t hw_max_log_errored);
+
+// Maps a peer NIC path to a stream_id in [0, num_streams - 1] using a
+// SplitMix64 avalanche so stream assignment is uncorrelated with
+// selectDciIndex() even when both num_dci and num_streams are powers of two.
+uint16_t selectDciStreamId(const std::string &peer_nic_path,
+                           uint16_t num_streams);
+
+enum class DciStreamState : uint8_t {
+    HEALTHY = 0,
+    NEEDS_RESET = 1,
+};
+
+enum class DciWcErrorAction : uint8_t {
+    kNone = 0,
+    kResetStream = 1,
+    kDrainDci = 2,
+};
+
+// Decides whether a DCI work-completion error should be ignored (expected
+// flush), handled with a stream-level reset (mlx5dv_dci_stream_id_reset), or
+// escalated to whole-DCI drain/reset.
+DciWcErrorAction decideDciWcErrorAction(bool streams_enabled,
+                                        bool dci_is_healthy,
+                                        bool stream_is_healthy,
+                                        bool is_flush_err,
+                                        int queried_qp_state);
+
+// Per-DCI stream inflight and stream-level error reset tracker. Accessed
+// exclusively by the owning transfer worker thread, so no mutex or atomics are
+// needed.
+class DciStreamTracker {
+   public:
+    explicit DciStreamTracker(uint16_t num_streams = 1);
+
+    void reset(uint16_t num_streams);
+
+    uint16_t numStreams() const { return num_streams_; }
+    bool enabled() const { return num_streams_ > 1; }
+    bool isStreamHealthy(uint16_t stream_id) const;
+    int inflight(uint16_t stream_id) const;
+    bool hasPendingResets() const { return pending_reset_count_ > 0; }
+    size_t pendingResetCount() const { return pending_reset_count_; }
+
+    void onPost(uint16_t stream_id, int count = 1);
+    void onComplete(uint16_t stream_id, int count = 1);
+
+    // Marks stream_id for stream-level reset once its inflight count reaches 0.
+    // Returns true if this call transitioned stream_id from HEALTHY to
+    // NEEDS_RESET.
+    bool markNeedsReset(uint16_t stream_id);
+
+    // Clears all pending stream resets (e.g., when whole-DCI recovery takes
+    // over). Does not modify inflight counts, which drain as flushed CQEs
+    // arrive.
+    void clearPendingResets();
+
+    // Resets every stream in NEEDS_RESET whose inflight count has reached 0 by
+    // calling reset_stream_fn(stream_id). Returns true if every attempted reset
+    // succeeded (or no stream was ready yet). On any non-zero reset failure,
+    // clears pending resets and returns false so the caller escalates to
+    // whole-DCI recovery.
+    template <typename ResetStreamFn>
+    bool processResets(ResetStreamFn &&reset_stream_fn) {
+        if (pending_reset_count_ == 0) return true;
+        for (uint16_t s = 0; s < num_streams_; ++s) {
+            if (states_[s] != DciStreamState::NEEDS_RESET) continue;
+            if (inflight_[s] > 0) continue;
+            if (reset_stream_fn(s) != 0) {
+                clearPendingResets();
+                return false;
+            }
+            states_[s] = DciStreamState::HEALTHY;
+            --pending_reset_count_;
+        }
+        return true;
+    }
+
+   private:
+    uint16_t num_streams_{1};
+    size_t pending_reset_count_{0};
+    std::vector<DciStreamState> states_;
+    std::vector<int> inflight_;
+};
 
 struct DciBatchAssignment {
     size_t dci_index{0};
@@ -128,6 +229,7 @@ struct DcPeerTarget {
     RailCounters *rail_counters{nullptr};
     Transport::SegmentID target_id{0};
     bool has_target_id{false};
+    uint16_t stream_id{0};
     std::list<std::string>::iterator fifo_it{};
     bool in_fifo{false};
     size_t retired_index{0};
@@ -165,7 +267,8 @@ class DcPeerCache {
     DcPeerTarget *getOrResolve(const std::string &peer_nic_path,
                                const DcPeerKey &key, const ibv_gid &peer_gid,
                                RailCounters *rail_counters = nullptr,
-                               Transport::SegmentID target_id = 0);
+                               Transport::SegmentID target_id = 0,
+                               uint16_t stream_id = 0);
 
     void onPost(DcPeerTarget *target);
     void onComplete(DcPeerTarget *target);
@@ -513,15 +616,29 @@ class RdmaDcContext {
     uint32_t dctNum() const { return dct_num_.load(std::memory_order_acquire); }
     uint64_t dcKey() const { return dc_key_; }
     size_t getTotalQPNumber() const;
+    bool dciStreamsEnabled() const;
+    uint16_t dciStreamCount() const;
+    uint8_t dciStreamLogConcurrent() const;
+    uint8_t dciStreamLogErrored() const;
+    uint64_t dciStreamResetCount() const {
+        return dci_stream_reset_count_.load(std::memory_order_relaxed);
+    }
+    uint64_t dciFullResetCount() const {
+        return dci_full_reset_count_.load(std::memory_order_relaxed);
+    }
 
+    // Worker-thread-only methods: must be called exclusively from the owning
+    // transfer worker thread `worker_id` (DcPeerCache and DciStreamTracker are
+    // unsynchronized per-worker structures).
     int submitPostSend(int worker_id, const std::string &peer_nic_path,
                        std::vector<Transport::Slice *> &slice_list,
                        std::vector<Transport::Slice *> &failed_slice_list,
                        size_t max_count = SIZE_MAX);
 
     void onSliceCompleted(int worker_id, Transport::Slice *slice);
-    void onDciWcError(int worker_id, int dci_index,
-                      const std::string &peer_nic_path);
+    void onDciWcError(int worker_id, int dci_index, uint16_t stream_id,
+                      const std::string &peer_nic_path,
+                      ibv_wc_status wc_status = IBV_WC_GENERAL_ERR);
     void processDciRecovery(int worker_id);
     bool hasPendingRecovery(int worker_id) const;
 
@@ -547,6 +664,8 @@ class RdmaDcContext {
     std::atomic<uint32_t> dct_num_{0};
     uint64_t dc_key_{0};
     std::atomic<uint64_t> peer_cache_generation_{0};
+    std::atomic<uint64_t> dci_stream_reset_count_{0};
+    std::atomic<uint64_t> dci_full_reset_count_{0};
     // Monitor-thread owned while workers run; cleared in deconstruct().
     DctRecoveryController dct_recovery_;
     std::atomic<bool> dct_recovery_pending_{false};

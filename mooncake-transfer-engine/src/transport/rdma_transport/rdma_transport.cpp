@@ -2161,6 +2161,7 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma.endpoint = nullptr;
             slice->rdma.dc_target = nullptr;
             slice->rdma.auto_gid_token = {};
+            slice->rdma.dci_stream_id = 0;
             slice->task = &task;
             slice->target_id = request.target_id;
             slice->status = Slice::PENDING;

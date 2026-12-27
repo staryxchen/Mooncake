@@ -113,12 +113,51 @@ if(USE_MLX5DV)
     }
   "
     MOONCAKE_HAVE_MLX5_DC)
+  check_cxx_source_compiles(
+    "
+    #include <infiniband/verbs.h>
+    #include <infiniband/mlx5dv.h>
+    int main() {
+      struct mlx5dv_context dv_ctx = {};
+      dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_DCI_STREAMS;
+      struct mlx5dv_qp_init_attr dv_attr = {};
+      dv_attr.comp_mask =
+          MLX5DV_QP_INIT_ATTR_MASK_DC |
+          MLX5DV_QP_INIT_ATTR_MASK_DCI_STREAMS;
+      dv_attr.dc_init_attr.dc_type = MLX5DV_DCTYPE_DCI;
+      dv_attr.dc_init_attr.dci_streams.log_num_concurent =
+          dv_ctx.dci_streams_caps.max_log_num_concurent;
+      dv_attr.dc_init_attr.dci_streams.log_num_errored =
+          dv_ctx.dci_streams_caps.max_log_num_errored;
+      int (*reset_fn)(struct ibv_qp *, uint16_t) =
+          &mlx5dv_dci_stream_id_reset;
+      (void)dv_attr;
+      (void)reset_fn;
+      volatile int never = 0;
+      if (never) {
+        struct ibv_qp_ex *qpx = ibv_qp_to_qp_ex(nullptr);
+        struct mlx5dv_qp_ex *mqpx = mlx5dv_qp_ex_from_ibv_qp_ex(qpx);
+        mlx5dv_wr_set_dc_addr_stream(mqpx, nullptr, 0, 0, 0);
+      }
+      return 0;
+    }
+  "
+    MOONCAKE_HAVE_MLX5_DCI_STREAMS)
   set(CMAKE_REQUIRED_INCLUDES "${_MOONCAKE_SAVED_REQUIRED_INCLUDES}")
   set(CMAKE_REQUIRED_LIBRARIES "${_MOONCAKE_SAVED_REQUIRED_LIBRARIES}")
   if(NOT MOONCAKE_HAVE_MLX5_DC)
     message(
       FATAL_ERROR
         "USE_MLX5DV=ON requires rdma-core mlx5dv DC support (MLX5DV_DCTYPE_DCI, MLX5DV_DCTYPE_DCT, MLX5DV_QP_CREATE_DISABLE_SCATTER_TO_CQE, mlx5dv_create_qp, mlx5dv_qp_ex_from_ibv_qp_ex, mlx5dv_wr_set_dc_addr, libmlx5, and libibverbs)."
+    )
+  endif()
+  if(MOONCAKE_HAVE_MLX5_DCI_STREAMS)
+    add_compile_definitions(MOONCAKE_HAVE_MLX5_DCI_STREAMS)
+    message(STATUS "RDMA DC multi-stream DCI support enabled")
+  else()
+    message(
+      STATUS
+        "RDMA DC multi-stream DCI support unavailable in installed libmlx5; falling back to single-stream DCI"
     )
   endif()
 endif()

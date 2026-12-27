@@ -288,6 +288,10 @@ struct GlobalConfig {
     // Experimental RDMA Dynamically Connected (DC) prototype parameters
     bool use_rdma_dc = false;
     size_t rdma_dc_num_dci = 4;  // valid range [1, 64]
+    // Concurrent hardware streams per DCI QP (0 = auto up to 16 clamped to HW
+    // caps, 1 = disabled/single-stream, [2, 256] = requested count rounded down
+    // to a power of two and clamped to HW caps).
+    size_t rdma_dc_num_dci_streams = 0;  // valid range [0, 256]
     RdmaDcDciSelection rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
 };
 

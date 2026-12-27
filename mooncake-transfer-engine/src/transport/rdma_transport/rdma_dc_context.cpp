@@ -100,6 +100,122 @@ size_t selectDciIndex(RdmaDcDciSelection policy,
     return std::hash<std::string>{}(peer_nic_path) % num_dci;
 }
 
+DciStreamConfig resolveDciStreamConfig(size_t requested_streams,
+                                       uint8_t hw_max_log_concurrent,
+                                       uint8_t hw_max_log_errored) {
+    DciStreamConfig cfg;
+    const uint8_t capped_hw_log =
+        std::min<uint8_t>(hw_max_log_concurrent, kMaxDciStreamsLog);
+    if (requested_streams == 1 || capped_hw_log == 0) {
+        return cfg;
+    }
+
+    uint8_t target_log = 0;
+    if (requested_streams == 0) {
+        target_log =
+            std::min<uint8_t>(kDefaultAutoDciStreamsLog, capped_hw_log);
+    } else {
+        size_t clamped = std::min(requested_streams, kMaxDciStreams);
+        while ((size_t{1} << (target_log + 1)) <= clamped &&
+               target_log < capped_hw_log) {
+            ++target_log;
+        }
+    }
+    if (target_log == 0) {
+        return cfg;
+    }
+
+    cfg.enabled = true;
+    cfg.log_num_concurrent = target_log;
+    cfg.log_num_errored = std::min<uint8_t>(target_log, hw_max_log_errored);
+    cfg.num_streams = static_cast<uint16_t>(uint32_t{1} << target_log);
+    return cfg;
+}
+
+uint16_t selectDciStreamId(const std::string &peer_nic_path,
+                           uint16_t num_streams) {
+    if (num_streams <= 1) return 0;
+    uint64_t h = static_cast<uint64_t>(std::hash<std::string>{}(peer_nic_path));
+    // SplitMix64 finalizer breaks bit-level correlation with
+    // selectDciIndex()'s (hash % num_dci) when both are powers of two.
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return static_cast<uint16_t>(h % num_streams);
+}
+
+DciWcErrorAction decideDciWcErrorAction(bool streams_enabled,
+                                        bool dci_is_healthy,
+                                        bool stream_is_healthy,
+                                        bool is_flush_err,
+                                        int queried_qp_state) {
+    if (!dci_is_healthy) {
+        return is_flush_err ? DciWcErrorAction::kNone
+                            : DciWcErrorAction::kDrainDci;
+    }
+    if (!streams_enabled) {
+        return is_flush_err ? DciWcErrorAction::kNone
+                            : DciWcErrorAction::kDrainDci;
+    }
+    if (is_flush_err && !stream_is_healthy) {
+        return DciWcErrorAction::kNone;
+    }
+    return queried_qp_state == IBV_QPS_RTS ? DciWcErrorAction::kResetStream
+                                           : DciWcErrorAction::kDrainDci;
+}
+
+DciStreamTracker::DciStreamTracker(uint16_t num_streams) { reset(num_streams); }
+
+void DciStreamTracker::reset(uint16_t num_streams) {
+    num_streams_ = num_streams > 1 ? num_streams : 1;
+    pending_reset_count_ = 0;
+    states_.assign(num_streams_, DciStreamState::HEALTHY);
+    inflight_.assign(num_streams_, 0);
+}
+
+bool DciStreamTracker::isStreamHealthy(uint16_t stream_id) const {
+    if (stream_id >= num_streams_) return true;
+    return states_[stream_id] == DciStreamState::HEALTHY;
+}
+
+int DciStreamTracker::inflight(uint16_t stream_id) const {
+    if (stream_id >= num_streams_) return 0;
+    return inflight_[stream_id];
+}
+
+void DciStreamTracker::onPost(uint16_t stream_id, int count) {
+    if (stream_id >= num_streams_ || count <= 0) return;
+    inflight_[stream_id] += count;
+}
+
+void DciStreamTracker::onComplete(uint16_t stream_id, int count) {
+    if (stream_id >= num_streams_ || count <= 0) return;
+    if (inflight_[stream_id] >= count) {
+        inflight_[stream_id] -= count;
+    } else {
+        LOG(WARNING) << "DciStreamTracker::onComplete underflow on stream_id="
+                     << stream_id << " (inflight=" << inflight_[stream_id]
+                     << ", count=" << count << ")";
+        inflight_[stream_id] = 0;
+    }
+}
+
+bool DciStreamTracker::markNeedsReset(uint16_t stream_id) {
+    if (num_streams_ <= 1 || stream_id >= num_streams_) return false;
+    if (states_[stream_id] == DciStreamState::NEEDS_RESET) return false;
+    states_[stream_id] = DciStreamState::NEEDS_RESET;
+    ++pending_reset_count_;
+    return true;
+}
+
+void DciStreamTracker::clearPendingResets() {
+    if (pending_reset_count_ == 0) return;
+    std::fill(states_.begin(), states_.end(), DciStreamState::HEALTHY);
+    pending_reset_count_ = 0;
+}
+
 size_t planDciBatchStriping(RdmaDcDciSelection policy,
                             const std::pair<size_t, int> *available_dcis,
                             size_t available_count, size_t requested,
@@ -306,13 +422,15 @@ DcPeerTarget *DcPeerCache::getOrResolve(const std::string &peer_nic_path,
                                         const DcPeerKey &key,
                                         const ibv_gid &peer_gid,
                                         RailCounters *rail_counters,
-                                        Transport::SegmentID target_id) {
+                                        Transport::SegmentID target_id,
+                                        uint16_t stream_id) {
     auto it = active_.find(peer_nic_path);
     if (it != active_.end() && it->second) {
         if (it->second->key == key && !it->second->retired) {
             it->second->rail_counters = rail_counters;
             it->second->target_id = target_id;
             it->second->has_target_id = true;
+            it->second->stream_id = stream_id;
             it->second->visited = true;
             return it->second.get();
         }
@@ -342,6 +460,7 @@ DcPeerTarget *DcPeerCache::getOrResolve(const std::string &peer_nic_path,
     entry->rail_counters = rail_counters;
     entry->target_id = target_id;
     entry->has_target_id = true;
+    entry->stream_id = stream_id;
     fifo_list_.push_front(peer_nic_path);
     entry->fifo_it = fifo_list_.begin();
     entry->in_fifo = true;
@@ -653,6 +772,7 @@ struct RdmaDcContext::Impl {
         mlx5dv_qp_ex *mqpx{nullptr};
         uint32_t qp_num{0};
         std::atomic<int> wr_depth{0};
+        DciStreamTracker stream_tracker;
     };
 
     struct WorkerDcState {
@@ -665,6 +785,7 @@ struct RdmaDcContext::Impl {
     ibv_srq *dct_srq{nullptr};
     ibv_qp *dct_qp{nullptr};
     int max_wr_depth{0};
+    DciStreamConfig stream_config;
     DciRecoveryTable recovery_table;
     std::vector<std::unique_ptr<WorkerDcState>> workers;
 };
@@ -827,6 +948,39 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
     impl_->max_wr_depth = static_cast<int>(globalConfig().max_wr);
     impl_->recovery_table.reset(num_workers, num_dci_per_worker);
 
+    DciStreamConfig stream_cfg;
+#ifdef MOONCAKE_HAVE_MLX5_DCI_STREAMS
+    if (globalConfig().rdma_dc_num_dci_streams != 1) {
+        mlx5dv_context dv_ctx = {};
+        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_DCI_STREAMS;
+        if (mlx5dv_query_device(context_.context(), &dv_ctx) == 0 &&
+            (dv_ctx.comp_mask & MLX5DV_CONTEXT_MASK_DCI_STREAMS) != 0) {
+            stream_cfg = resolveDciStreamConfig(
+                globalConfig().rdma_dc_num_dci_streams,
+                dv_ctx.dci_streams_caps.max_log_num_concurent,
+                dv_ctx.dci_streams_caps.max_log_num_errored);
+        }
+        if (globalConfig().rdma_dc_num_dci_streams >= 2 &&
+            !stream_cfg.enabled) {
+            LOG(WARNING) << "RDMA DC: device " << context_.deviceName()
+                         << " does not support multi-stream DCI "
+                            "(max_log_num_concurent="
+                         << static_cast<int>(
+                                dv_ctx.dci_streams_caps.max_log_num_concurent)
+                         << "); falling back to single-stream DCI";
+        }
+    }
+#else
+    if (globalConfig().rdma_dc_num_dci_streams >= 2) {
+        LOG(WARNING) << "RDMA DC: MC_RDMA_DC_NUM_DCI_STREAMS="
+                     << globalConfig().rdma_dc_num_dci_streams
+                     << " requested on " << context_.deviceName()
+                     << ", but binary was built without mlx5 DCI streams "
+                        "support; using single-stream DCI";
+    }
+#endif
+    impl_->stream_config = stream_cfg;
+
     const auto gid_snap = context_.gidSelection();
     ibv_gid local_gid = {};
     if (gid_snap.gid_index < 0 || parseRdmaGidString(gid_snap.gid, local_gid)) {
@@ -923,9 +1077,43 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
                                 MLX5DV_QP_INIT_ATTR_MASK_QP_CREATE_FLAGS;
             dv_attr.create_flags = MLX5DV_QP_CREATE_DISABLE_SCATTER_TO_CQE;
             dv_attr.dc_init_attr.dc_type = MLX5DV_DCTYPE_DCI;
+            uint16_t slot_streams = 1;
+#ifdef MOONCAKE_HAVE_MLX5_DCI_STREAMS
+            if (stream_cfg.enabled) {
+                dv_attr.comp_mask |= MLX5DV_QP_INIT_ATTR_MASK_DCI_STREAMS;
+                dv_attr.dc_init_attr.dci_streams.log_num_concurent =
+                    stream_cfg.log_num_concurrent;
+                dv_attr.dc_init_attr.dci_streams.log_num_errored =
+                    stream_cfg.log_num_errored;
+                slot_streams = stream_cfg.num_streams;
+            }
+#endif
 
             slot->qp.reset(
                 mlx5dv_create_qp(context_.context(), &qp_attr, &dv_attr));
+#ifdef MOONCAKE_HAVE_MLX5_DCI_STREAMS
+            if (!slot->qp && slot_streams > 1 &&
+                (errno == EOPNOTSUPP || errno == EINVAL)) {
+                const int stream_err = errno;
+                LOG_FIRST_N(WARNING, 4)
+                    << "RDMA DC: multi-stream DCI creation failed on "
+                    << context_.deviceName() << " (worker=" << w
+                    << ", dci=" << d << ", streams=" << slot_streams
+                    << ", log_errored="
+                    << static_cast<int>(stream_cfg.log_num_errored)
+                    << "): " << strerror(stream_err)
+                    << "; falling back to single-stream DCI";
+                dv_attr.comp_mask &= ~MLX5DV_QP_INIT_ATTR_MASK_DCI_STREAMS;
+                dv_attr.dc_init_attr.dci_streams = {};
+                slot_streams = 1;
+                if (w == 0 && d == 0) {
+                    stream_cfg = DciStreamConfig{};
+                    impl_->stream_config = stream_cfg;
+                }
+                slot->qp.reset(
+                    mlx5dv_create_qp(context_.context(), &qp_attr, &dv_attr));
+            }
+#endif
             if (!slot->qp) {
                 const int err = errno;
                 LOG(ERROR) << "RDMA DC: failed to create DCI (worker=" << w
@@ -939,6 +1127,40 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
             slot->qpx = ibv_qp_to_qp_ex(slot->qp.get());
             slot->mqpx =
                 slot->qpx ? mlx5dv_qp_ex_from_ibv_qp_ex(slot->qpx) : nullptr;
+#ifdef MOONCAKE_HAVE_MLX5_DCI_STREAMS
+            if (slot_streams > 1 &&
+                (!slot->mqpx || !slot->mqpx->wr_set_dc_addr_stream)) {
+                LOG_FIRST_N(WARNING, 4)
+                    << "RDMA DC: DCI does not expose wr_set_dc_addr_stream on "
+                    << context_.deviceName()
+                    << "; recreating as single-stream DCI";
+                (void)slot->destroy();
+                dv_attr.comp_mask &= ~MLX5DV_QP_INIT_ATTR_MASK_DCI_STREAMS;
+                dv_attr.dc_init_attr.dci_streams = {};
+                slot_streams = 1;
+                if (w == 0 && d == 0) {
+                    stream_cfg = DciStreamConfig{};
+                    impl_->stream_config = stream_cfg;
+                }
+                slot->qp.reset(
+                    mlx5dv_create_qp(context_.context(), &qp_attr, &dv_attr));
+                if (!slot->qp) {
+                    const int err = errno;
+                    LOG(ERROR)
+                        << "RDMA DC: failed to recreate single-stream "
+                           "DCI (worker="
+                        << w << ", dci=" << d << ") on "
+                        << context_.deviceName() << ": " << strerror(err);
+                    slot.reset();
+                    deconstruct();
+                    return err == EOPNOTSUPP ? ERR_NOT_IMPLEMENTED
+                                             : ERR_CONTEXT;
+                }
+                slot->qpx = ibv_qp_to_qp_ex(slot->qp.get());
+                slot->mqpx = slot->qpx ? mlx5dv_qp_ex_from_ibv_qp_ex(slot->qpx)
+                                       : nullptr;
+            }
+#endif
             if (!slot->qpx || !slot->mqpx || !slot->mqpx->wr_set_dc_addr) {
                 LOG(ERROR) << "RDMA DC: DCI does not expose mlx5dv_qp_ex DC "
                               "send ops on "
@@ -948,6 +1170,7 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
                 return ERR_NOT_IMPLEMENTED;
             }
             slot->qp_num = slot->qp.get()->qp_num;
+            slot->stream_tracker.reset(slot_streams);
 
             const int rts_ret = transitionDciToRts(context_, slot->qp.get(), d);
             if (rts_ret != 0) {
@@ -988,6 +1211,7 @@ int RdmaDcContext::deconstruct() {
     }
     impl_->workers.clear();
     impl_->recovery_table.reset(0, 0);
+    impl_->stream_config = DciStreamConfig{};
 
     {
         std::lock_guard<std::mutex> guard(dct_mutex_);
@@ -1028,6 +1252,23 @@ size_t RdmaDcContext::getTotalQPNumber() const {
         if (worker) total += worker->dcis.size();
     }
     return total;
+}
+
+bool RdmaDcContext::dciStreamsEnabled() const {
+    return initialized() && impl_ && impl_->stream_config.enabled;
+}
+
+uint16_t RdmaDcContext::dciStreamCount() const {
+    return (initialized() && impl_) ? impl_->stream_config.num_streams : 1;
+}
+
+uint8_t RdmaDcContext::dciStreamLogConcurrent() const {
+    return (initialized() && impl_) ? impl_->stream_config.log_num_concurrent
+                                    : 0;
+}
+
+uint8_t RdmaDcContext::dciStreamLogErrored() const {
+    return (initialized() && impl_) ? impl_->stream_config.log_num_errored : 0;
 }
 
 int RdmaDcContext::refreshLocalDct(int gid_index, const ibv_gid &local_gid) {
@@ -1240,8 +1481,11 @@ int RdmaDcContext::submitPostSend(
         }
 #endif
 
-        target = worker->peer_cache->getOrResolve(
-            peer_nic_path, peer_key, peer_gid, rail_counters, target_id);
+        const uint16_t peer_stream_id =
+            selectDciStreamId(peer_nic_path, impl_->stream_config.num_streams);
+        target = worker->peer_cache->getOrResolve(peer_nic_path, peer_key,
+                                                  peer_gid, rail_counters,
+                                                  target_id, peer_stream_id);
         if (!target || !target->ah) {
             failSliceList(slice_list, failed_slice_list, requested);
             return ERR_ENDPOINT;
@@ -1249,6 +1493,7 @@ int RdmaDcContext::submitPostSend(
     }
 
     const size_t num_dci = worker->dcis.size();
+    const uint16_t target_stream_id = target->stream_id;
     const RdmaDcDciSelection policy = globalConfig().rdma_dc_dci_selection;
     const size_t start_dci =
         policy == RdmaDcDciSelection::ROUND_ROBIN
@@ -1270,9 +1515,17 @@ int RdmaDcContext::submitPostSend(
             }
             continue;
         }
+        auto &slot = worker->dcis[idx];
+        if (slot->stream_tracker.enabled()) {
+            const uint16_t sid =
+                target_stream_id % slot->stream_tracker.numStreams();
+            if (!slot->stream_tracker.isStreamHealthy(sid)) {
+                any_recoverable = true;
+                continue;
+            }
+        }
         any_healthy = true;
-        const int depth =
-            worker->dcis[idx]->wr_depth.load(std::memory_order_relaxed);
+        const int depth = slot->wr_depth.load(std::memory_order_relaxed);
         const int avail = impl_->max_wr_depth - depth;
         if (avail > 0 && avail_count < kMaxDciPerWorker) {
             avail_dcis[avail_count++] = {idx, avail};
@@ -1316,6 +1569,12 @@ int RdmaDcContext::submitPostSend(
         const DciBatchAssignment &part = plan[p];
         auto &slot = worker->dcis[part.dci_index];
         const size_t end = part.start + part.count;
+        const bool use_streams = slot->stream_tracker.enabled();
+        const uint16_t stream_id =
+            use_streams
+                ? static_cast<uint16_t>(target_stream_id %
+                                        slot->stream_tracker.numStreams())
+                : 0;
 
         for (size_t i = part.start; i < end; ++i) {
             auto *slice = slice_list[i];
@@ -1324,6 +1583,7 @@ int RdmaDcContext::submitPostSend(
             slice->rdma.auto_gid_token = {};
             slice->rdma.qp_depth = &slot->wr_depth;
             slice->rdma.qp_index = static_cast<int>(part.dci_index);
+            slice->rdma.dci_stream_id = stream_id;
             slice->ts = post_ts;
             slice->status = Transport::Slice::POSTED;
         }
@@ -1332,6 +1592,10 @@ int RdmaDcContext::submitPostSend(
                                  std::memory_order_acq_rel);
         cq_outstanding->fetch_add(static_cast<int>(part.count),
                                   std::memory_order_acq_rel);
+        if (use_streams) {
+            slot->stream_tracker.onPost(stream_id,
+                                        static_cast<int>(part.count));
+        }
         for (size_t i = 0; i < part.count; ++i) {
             worker->peer_cache->onPost(target);
         }
@@ -1349,8 +1613,17 @@ int RdmaDcContext::submitPostSend(
                 ibv_wr_rdma_write(slot->qpx, slice->rdma.dest_rkey,
                                   slice->rdma.dest_addr);
             }
-            mlx5dv_wr_set_dc_addr(slot->mqpx, target->ah, target->key.dct_num,
-                                  target->key.dc_key);
+#ifdef MOONCAKE_HAVE_MLX5_DCI_STREAMS
+            if (use_streams) {
+                mlx5dv_wr_set_dc_addr_stream(slot->mqpx, target->ah,
+                                             target->key.dct_num,
+                                             target->key.dc_key, stream_id);
+            } else
+#endif
+            {
+                mlx5dv_wr_set_dc_addr(slot->mqpx, target->ah,
+                                      target->key.dct_num, target->key.dc_key);
+            }
             ibv_wr_set_sge(slot->qpx, slice->rdma.source_lkey,
                            reinterpret_cast<uint64_t>(slice->source_addr),
                            static_cast<uint32_t>(slice->length));
@@ -1360,17 +1633,24 @@ int RdmaDcContext::submitPostSend(
             LOG(ERROR) << "RDMA DC: ibv_wr_complete failed on "
                        << context_.deviceName() << " (worker=" << worker_id
                        << ", dci=" << part.dci_index
+                       << ", stream_id=" << stream_id
                        << ", peer=" << peer_nic_path << "): " << strerror(rc);
             context_.untrackPostedSlices(slice_list, part.start, part.count);
             slot->wr_depth.fetch_sub(static_cast<int>(part.count),
                                      std::memory_order_acq_rel);
             cq_outstanding->fetch_sub(static_cast<int>(part.count),
                                       std::memory_order_acq_rel);
+            if (use_streams) {
+                slot->stream_tracker.onComplete(stream_id,
+                                                static_cast<int>(part.count));
+                slot->stream_tracker.clearPendingResets();
+            }
             for (size_t i = part.start; i < end; ++i) {
                 auto *slice = slice_list[i];
                 worker->peer_cache->onComplete(target);
                 slice->rdma.dc_target = nullptr;
                 slice->rdma.qp_depth = nullptr;
+                slice->rdma.dci_stream_id = 0;
                 failed_slice_list.push_back(slice);
             }
             impl_->recovery_table.requestDrain(worker_id, part.dci_index);
@@ -1395,26 +1675,95 @@ void RdmaDcContext::onSliceCompleted(int worker_id, Transport::Slice *slice) {
         return;
     }
     auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
-    if (worker && worker->peer_cache) {
+    if (!worker) return;
+    if (worker->peer_cache) {
         worker->peer_cache->onComplete(target);
+    }
+    const int dci_idx = slice->rdma.qp_index;
+    if (dci_idx >= 0 && static_cast<size_t>(dci_idx) < worker->dcis.size() &&
+        worker->dcis[static_cast<size_t>(dci_idx)]) {
+        auto &tracker =
+            worker->dcis[static_cast<size_t>(dci_idx)]->stream_tracker;
+        if (tracker.enabled()) {
+            tracker.onComplete(slice->rdma.dci_stream_id, 1);
+        }
     }
 }
 
 void RdmaDcContext::onDciWcError(int worker_id, int dci_index,
-                                 const std::string &peer_nic_path) {
-    if (!impl_ || dci_index < 0) return;
-    if (impl_->recovery_table.requestDrain(worker_id,
-                                           static_cast<size_t>(dci_index))) {
-        LOG(WARNING) << "RDMA DC: scheduling DCI recovery on "
-                     << context_.deviceName() << " (worker=" << worker_id
-                     << ", dci=" << dci_index << ", peer=" << peer_nic_path
-                     << ")";
+                                 uint16_t stream_id,
+                                 const std::string &peer_nic_path,
+                                 ibv_wc_status wc_status) {
+    if (!impl_ || dci_index < 0 || worker_id < 0 ||
+        static_cast<size_t>(worker_id) >= impl_->workers.size()) {
+        return;
     }
-    if (worker_id >= 0 &&
-        static_cast<size_t>(worker_id) < impl_->workers.size()) {
-        auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
-        if (worker && worker->peer_cache) {
-            worker->peer_cache->invalidatePeer(peer_nic_path);
+    auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
+    if (!worker) return;
+
+    const bool is_flush_err = (wc_status == IBV_WC_WR_FLUSH_ERR);
+    if (!is_flush_err && worker->peer_cache) {
+        worker->peer_cache->invalidatePeer(peer_nic_path);
+    }
+
+    const size_t dci_idx = static_cast<size_t>(dci_index);
+    if (dci_idx >= worker->dcis.size() || !worker->dcis[dci_idx]) return;
+    auto &slot = worker->dcis[dci_idx];
+
+    const bool streams_enabled = slot->stream_tracker.enabled();
+    const bool dci_is_healthy =
+        impl_->recovery_table.isHealthy(worker_id, dci_idx);
+    const bool stream_is_healthy =
+        !streams_enabled || slot->stream_tracker.isStreamHealthy(stream_id);
+
+    // Fast path: expected WR_FLUSH_ERR on an already-draining DCI or
+    // already-errored stream needs no ibv_query_qp() syscall or state change.
+    if (is_flush_err &&
+        (!streams_enabled || !dci_is_healthy || !stream_is_healthy)) {
+        return;
+    }
+
+    int queried_qp_state = IBV_QPS_ERR;
+    if (streams_enabled && dci_is_healthy && slot->qp) {
+        ibv_qp_attr attr = {};
+        ibv_qp_init_attr init_attr = {};
+        if (ibv_query_qp(slot->qp.get(), &attr, IBV_QP_STATE, &init_attr) ==
+            0) {
+            queried_qp_state = attr.qp_state;
+        }
+    }
+
+    DciWcErrorAction action = decideDciWcErrorAction(
+        streams_enabled, dci_is_healthy, stream_is_healthy, is_flush_err,
+        queried_qp_state);
+
+    if (action == DciWcErrorAction::kResetStream) {
+        if (stream_id >= slot->stream_tracker.numStreams()) {
+            LOG(ERROR) << "RDMA DC: out-of-range stream_id=" << stream_id
+                       << " (num_streams=" << slot->stream_tracker.numStreams()
+                       << ") on " << context_.deviceName()
+                       << " (worker=" << worker_id << ", dci=" << dci_index
+                       << ", peer=" << peer_nic_path
+                       << "); escalating to whole-DCI recovery";
+            action = DciWcErrorAction::kDrainDci;
+        } else if (slot->stream_tracker.markNeedsReset(stream_id)) {
+            LOG(WARNING) << "RDMA DC: scheduling DCI stream reset on "
+                         << context_.deviceName() << " (worker=" << worker_id
+                         << ", dci=" << dci_index << ", qpn=" << slot->qp_num
+                         << ", stream_id=" << stream_id
+                         << ", peer=" << peer_nic_path
+                         << ", status=" << ibv_wc_status_str(wc_status) << ")";
+        }
+    }
+    if (action == DciWcErrorAction::kDrainDci) {
+        slot->stream_tracker.clearPendingResets();
+        if (impl_->recovery_table.requestDrain(worker_id, dci_idx)) {
+            LOG(WARNING) << "RDMA DC: scheduling DCI recovery on "
+                         << context_.deviceName() << " (worker=" << worker_id
+                         << ", dci=" << dci_index << ", qpn=" << slot->qp_num
+                         << ", stream_id=" << stream_id
+                         << ", peer=" << peer_nic_path
+                         << ", status=" << ibv_wc_status_str(wc_status) << ")";
         }
     }
 }
@@ -1424,11 +1773,77 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
         static_cast<size_t>(worker_id) >= impl_->workers.size()) {
         return;
     }
-    if (!impl_->recovery_table.hasPendingRecovery(worker_id)) {
-        return;
-    }
     auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
     if (!worker) return;
+
+    const bool has_dci_recovery =
+        impl_->recovery_table.hasPendingRecovery(worker_id);
+    bool has_stream_recovery = false;
+    for (const auto &slot : worker->dcis) {
+        if (slot && slot->stream_tracker.hasPendingResets()) {
+            has_stream_recovery = true;
+            break;
+        }
+    }
+    if (!has_dci_recovery && !has_stream_recovery) {
+        return;
+    }
+
+    // Any DCI already undergoing whole-DCI recovery will reset all streams via
+    // RESET -> INIT -> RTR -> RTS, so drop stale per-stream reset markers.
+    if (has_dci_recovery) {
+        for (size_t d = 0; d < worker->dcis.size(); ++d) {
+            if (worker->dcis[d] && impl_->recovery_table.state(worker_id, d) !=
+                                       DciState::HEALTHY) {
+                worker->dcis[d]->stream_tracker.clearPendingResets();
+            }
+        }
+    }
+
+    bool escalated_to_dci_recovery = false;
+#ifdef MOONCAKE_HAVE_MLX5_DCI_STREAMS
+    if (has_stream_recovery) {
+        for (size_t d = 0; d < worker->dcis.size(); ++d) {
+            auto &slot = worker->dcis[d];
+            if (!slot || !slot->stream_tracker.hasPendingResets()) continue;
+            if (impl_->recovery_table.state(worker_id, d) !=
+                DciState::HEALTHY) {
+                slot->stream_tracker.clearPendingResets();
+                continue;
+            }
+            const bool ok = slot->stream_tracker.processResets(
+                [this, &slot, worker_id, d](uint16_t sid) -> int {
+                    if (!slot->qp) return ERR_INVALID_ARGUMENT;
+                    const int ret =
+                        mlx5dv_dci_stream_id_reset(slot->qp.get(), sid);
+                    if (ret != 0) {
+                        LOG(WARNING)
+                            << "RDMA DC: mlx5dv_dci_stream_id_reset failed on "
+                            << context_.deviceName() << " (worker=" << worker_id
+                            << ", dci=" << d << ", qpn=" << slot->qp_num
+                            << ", stream_id=" << sid << "): " << strerror(ret)
+                            << "; escalating to whole-DCI recovery";
+                        return ret;
+                    }
+                    dci_stream_reset_count_.fetch_add(
+                        1, std::memory_order_relaxed);
+                    VLOG(1) << "RDMA DC: reset DCI stream on "
+                            << context_.deviceName() << " (worker=" << worker_id
+                            << ", dci=" << d << ", qpn=" << slot->qp_num
+                            << ", stream_id=" << sid << ")";
+                    return 0;
+                });
+            if (!ok) {
+                impl_->recovery_table.requestDrain(worker_id, d);
+                escalated_to_dci_recovery = true;
+            }
+        }
+    }
+#endif
+
+    if (!has_dci_recovery && !escalated_to_dci_recovery) {
+        return;
+    }
 
     bool already_quarantined[kMaxDciPerWorker] = {};
     const size_t tracked_dcis = std::min(worker->dcis.size(), kMaxDciPerWorker);
@@ -1468,8 +1883,13 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
                 !worker->dcis[dci_idx]->qp) {
                 return ERR_INVALID_ARGUMENT;
             }
-            return transitionDciToRts(context_, worker->dcis[dci_idx]->qp.get(),
-                                      dci_idx);
+            worker->dcis[dci_idx]->stream_tracker.clearPendingResets();
+            const int rc = transitionDciToRts(
+                context_, worker->dcis[dci_idx]->qp.get(), dci_idx);
+            if (rc == 0) {
+                dci_full_reset_count_.fetch_add(1, std::memory_order_relaxed);
+            }
+            return rc;
         });
 
     for (size_t d = 0; d < tracked_dcis; ++d) {
@@ -1485,7 +1905,17 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
 
 bool RdmaDcContext::hasPendingRecovery(int worker_id) const {
     if (!impl_) return false;
-    return impl_->recovery_table.hasPendingRecovery(worker_id);
+    if (impl_->recovery_table.hasPendingRecovery(worker_id)) return true;
+    if (worker_id < 0 ||
+        static_cast<size_t>(worker_id) >= impl_->workers.size()) {
+        return false;
+    }
+    const auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
+    if (!worker) return false;
+    for (const auto &slot : worker->dcis) {
+        if (slot && slot->stream_tracker.hasPendingResets()) return true;
+    }
+    return false;
 }
 
 bool RdmaDcContext::hasPendingDctRecovery() const {
@@ -1608,6 +2038,14 @@ int RdmaDcContext::deconstruct() {
 
 size_t RdmaDcContext::getTotalQPNumber() const { return 0; }
 
+bool RdmaDcContext::dciStreamsEnabled() const { return false; }
+
+uint16_t RdmaDcContext::dciStreamCount() const { return 1; }
+
+uint8_t RdmaDcContext::dciStreamLogConcurrent() const { return 0; }
+
+uint8_t RdmaDcContext::dciStreamLogErrored() const { return 0; }
+
 int RdmaDcContext::refreshLocalDct(int, const ibv_gid &) {
     return ERR_NOT_IMPLEMENTED;
 }
@@ -1632,7 +2070,8 @@ int RdmaDcContext::submitPostSend(
 
 void RdmaDcContext::onSliceCompleted(int, Transport::Slice *) {}
 
-void RdmaDcContext::onDciWcError(int, int, const std::string &) {}
+void RdmaDcContext::onDciWcError(int, int, uint16_t, const std::string &,
+                                 ibv_wc_status) {}
 
 void RdmaDcContext::processDciRecovery(int) {}
 

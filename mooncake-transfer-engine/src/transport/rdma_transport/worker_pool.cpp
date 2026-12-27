@@ -1987,6 +1987,12 @@ void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
             // real network errors and should not trigger rail failure handling
             // or endpoint deletion.
             if (wc.status == IBV_WC_WR_FLUSH_ERR) {
+                if (context_.dcEnabled()) {
+                    context_.dcContext()->onDciWcError(
+                        thread_id, slice->rdma.qp_index,
+                        slice->rdma.dci_stream_id, slice->peerNicPath(),
+                        wc.status);
+                }
                 if (!context_.active()) {
                     if (globalConfig().trace)
                         LOG(INFO) << "Worker: WR flush error on inactive "
@@ -2029,7 +2035,8 @@ void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
                        << "): " << ibv_wc_status_str(wc.status);
             if (context_.dcEnabled()) {
                 context_.dcContext()->onDciWcError(
-                    thread_id, slice->rdma.qp_index, slice->peerNicPath());
+                    thread_id, slice->rdma.qp_index, slice->rdma.dci_stream_id,
+                    slice->peerNicPath(), wc.status);
             }
             auto *retry_list = &failed_slice_list;
             const bool local_wc_failure = isLocalWcFailure(wc);
@@ -2405,6 +2412,7 @@ bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
         slice->rdma.source_lkey = lkey[device_id];
         slice->rdma.endpoint = nullptr;
         slice->rdma.dc_target = nullptr;
+        slice->rdma.dci_stream_id = 0;
         slice->ts = 0;
 
         std::vector<Transport::Slice *> handoff{slice};

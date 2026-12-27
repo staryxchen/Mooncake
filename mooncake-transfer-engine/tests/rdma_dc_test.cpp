@@ -32,6 +32,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -210,20 +211,27 @@ std::string makeNicMatrixJson(const std::string &dev_name) {
 }
 
 void waitTransferDone(TransferEngine &engine, BatchID batch_id,
+                      size_t task_count = 1,
                       std::chrono::seconds timeout = std::chrono::seconds(10)) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     TransferStatus status;
     while (std::chrono::steady_clock::now() < deadline) {
-        Status s = engine.getTransferStatus(batch_id, 0, status);
-        ASSERT_TRUE(s.ok()) << s.ToString();
-        if (status.s == TransferStatusEnum::COMPLETED) {
+        bool all_completed = true;
+        for (size_t task_id = 0; task_id < task_count; ++task_id) {
+            Status s = engine.getTransferStatus(batch_id, task_id, status);
+            ASSERT_TRUE(s.ok()) << s.ToString();
+            ASSERT_NE(status.s, TransferStatusEnum::FAILED);
+            if (status.s != TransferStatusEnum::COMPLETED) {
+                all_completed = false;
+            }
+        }
+        if (all_completed) {
             const Status free_status = engine.freeBatchID(batch_id);
             ASSERT_TRUE(free_status.ok() ||
                         free_status.IsBatchCleanupDeferred())
                 << free_status.ToString();
             return;
         }
-        ASSERT_NE(status.s, TransferStatusEnum::FAILED);
         std::this_thread::yield();
     }
     FAIL() << "Timed out waiting for RDMA DC transfer completion";
@@ -255,70 +263,91 @@ TEST(RdmaDcConfigTest, DefaultsAndValidParsing) {
     GlobalConfigGuard guard;
     EnvVarScope use_dc("MC_USE_RDMA_DC");
     EnvVarScope num_dci("MC_RDMA_DC_NUM_DCI");
+    EnvVarScope num_streams("MC_RDMA_DC_NUM_DCI_STREAMS");
     EnvVarScope dci_sel("MC_RDMA_DC_DCI_SELECTION");
 
     use_dc.unset();
     num_dci.unset();
+    num_streams.unset();
     dci_sel.unset();
 
     GlobalConfig cfg;
     EXPECT_FALSE(cfg.use_rdma_dc);
     EXPECT_EQ(cfg.rdma_dc_num_dci, 4u);
+    EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 0u);
     EXPECT_EQ(cfg.rdma_dc_dci_selection, RdmaDcDciSelection::PEER_HASH);
 
     loadGlobalConfig(cfg);
     EXPECT_FALSE(cfg.use_rdma_dc);
     EXPECT_EQ(cfg.rdma_dc_num_dci, 4u);
+    EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 0u);
 
     use_dc.set("true");
     num_dci.set("16");
+    num_streams.set("8");
     dci_sel.set("round_robin");
     loadGlobalConfig(cfg);
     EXPECT_TRUE(cfg.use_rdma_dc);
     EXPECT_EQ(cfg.rdma_dc_num_dci, 16u);
+    EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 8u);
     EXPECT_EQ(cfg.rdma_dc_dci_selection, RdmaDcDciSelection::ROUND_ROBIN);
 
     use_dc.set("0");
     num_dci.set("1");
+    num_streams.set("1");
     dci_sel.set("PEER_HASH");
     loadGlobalConfig(cfg);
     EXPECT_FALSE(cfg.use_rdma_dc);
     EXPECT_EQ(cfg.rdma_dc_num_dci, 1u);
+    EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 1u);
     EXPECT_EQ(cfg.rdma_dc_dci_selection, RdmaDcDciSelection::PEER_HASH);
 
     num_dci.set("64");
+    num_streams.set("256");
     loadGlobalConfig(cfg);
     EXPECT_EQ(cfg.rdma_dc_num_dci, 64u);
+    EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 256u);
+
+    num_streams.set("0");
+    loadGlobalConfig(cfg);
+    EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 0u);
 }
 
 TEST(RdmaDcConfigTest, InvalidEnvValuesAreIgnored) {
     EnvVarScope use_dc("MC_USE_RDMA_DC");
     EnvVarScope num_dci("MC_RDMA_DC_NUM_DCI");
+    EnvVarScope num_streams("MC_RDMA_DC_NUM_DCI_STREAMS");
     EnvVarScope dci_sel("MC_RDMA_DC_DCI_SELECTION");
 
     use_dc.set("maybe");
     num_dci.set("0");
+    num_streams.set("-1");
     dci_sel.set("random");
     {
         GlobalConfig cfg;
         loadGlobalConfig(cfg);
         EXPECT_FALSE(cfg.use_rdma_dc);
         EXPECT_EQ(cfg.rdma_dc_num_dci, 4u);
+        EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 0u);
         EXPECT_EQ(cfg.rdma_dc_dci_selection, RdmaDcDciSelection::PEER_HASH);
     }
 
     num_dci.set("65");
+    num_streams.set("257");
     {
         GlobalConfig cfg;
         loadGlobalConfig(cfg);
         EXPECT_EQ(cfg.rdma_dc_num_dci, 4u);
+        EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 0u);
     }
 
     num_dci.set("8abc");
+    num_streams.set("16x");
     {
         GlobalConfig cfg;
         loadGlobalConfig(cfg);
         EXPECT_EQ(cfg.rdma_dc_num_dci, 4u);
+        EXPECT_EQ(cfg.rdma_dc_num_dci_streams, 0u);
     }
 }
 
@@ -1359,6 +1388,239 @@ TEST(RdmaDcUnitTest, DctRecoveryControllerBackoffAndExhaustion) {
     EXPECT_FALSE(ctrl.isExhausted());
 }
 
+TEST(RdmaDcUnitTest, ResolveDciStreamConfigCases) {
+    // Hardware without DCI streams support always resolves to disabled.
+    {
+        const auto cfg = resolveDciStreamConfig(0, 0, 0);
+        EXPECT_FALSE(cfg.enabled);
+        EXPECT_EQ(cfg.num_streams, 1u);
+        EXPECT_EQ(cfg.log_num_concurrent, 0u);
+        EXPECT_EQ(cfg.log_num_errored, 0u);
+    }
+
+    // Explicit 1 disables multi-stream even when hardware supports it.
+    {
+        const auto cfg = resolveDciStreamConfig(1, 5, 3);
+        EXPECT_FALSE(cfg.enabled);
+        EXPECT_EQ(cfg.num_streams, 1u);
+    }
+
+    // Auto (0) picks min(kDefaultAutoDciStreamsLog=4, hw_max_log_concurrent)
+    // and clamps log_num_errored to min(target_log, hw_max_log_errored).
+    {
+        const auto cfg = resolveDciStreamConfig(0, 5, 2);
+        EXPECT_TRUE(cfg.enabled);
+        EXPECT_EQ(cfg.log_num_concurrent, kDefaultAutoDciStreamsLog);
+        EXPECT_EQ(cfg.num_streams, 16u);
+        EXPECT_EQ(cfg.log_num_errored, 2u);
+    }
+    {
+        const auto cfg = resolveDciStreamConfig(0, 3, 5);
+        EXPECT_TRUE(cfg.enabled);
+        EXPECT_EQ(cfg.log_num_concurrent, 3u);
+        EXPECT_EQ(cfg.num_streams, 8u);
+        EXPECT_EQ(cfg.log_num_errored, 3u);
+    }
+
+    // Explicit power-of-two and non-power-of-two requests round down and clamp
+    // to hardware limits.
+    {
+        const auto cfg = resolveDciStreamConfig(12, 5, 3);
+        EXPECT_TRUE(cfg.enabled);
+        EXPECT_EQ(cfg.log_num_concurrent, 3u);
+        EXPECT_EQ(cfg.num_streams, 8u);
+        EXPECT_EQ(cfg.log_num_errored, 3u);
+    }
+    {
+        const auto cfg = resolveDciStreamConfig(128, 4, 2);
+        EXPECT_TRUE(cfg.enabled);
+        EXPECT_EQ(cfg.log_num_concurrent, 4u);
+        EXPECT_EQ(cfg.num_streams, 16u);
+        EXPECT_EQ(cfg.log_num_errored, 2u);
+    }
+    // Boundary requests 2, 3 and hw_max_log_errored == 0 with concurrent
+    // streams still enabled (error isolation falls back to whole-DCI on QP
+    // ERR).
+    {
+        const auto cfg = resolveDciStreamConfig(2, 4, 0);
+        EXPECT_TRUE(cfg.enabled);
+        EXPECT_EQ(cfg.log_num_concurrent, 1u);
+        EXPECT_EQ(cfg.num_streams, 2u);
+        EXPECT_EQ(cfg.log_num_errored, 0u);
+    }
+    {
+        const auto cfg = resolveDciStreamConfig(3, 4, 2);
+        EXPECT_TRUE(cfg.enabled);
+        EXPECT_EQ(cfg.log_num_concurrent, 1u);
+        EXPECT_EQ(cfg.num_streams, 2u);
+        EXPECT_EQ(cfg.log_num_errored, 1u);
+    }
+    {
+        const auto cfg = resolveDciStreamConfig(256, 12, 10);
+        EXPECT_TRUE(cfg.enabled);
+        EXPECT_EQ(cfg.log_num_concurrent, kMaxDciStreamsLog);
+        EXPECT_EQ(cfg.num_streams, kMaxDciStreams);
+        EXPECT_EQ(cfg.log_num_errored, kMaxDciStreamsLog);
+    }
+}
+
+TEST(RdmaDcUnitTest,
+     SelectDciStreamIdDeterministicAndUncorrelatedWithDciIndex) {
+    EXPECT_EQ(selectDciStreamId("10.0.0.1:12001@mlx5_0", 0), 0u);
+    EXPECT_EQ(selectDciStreamId("10.0.0.1:12001@mlx5_0", 1), 0u);
+
+    const uint16_t s1 = selectDciStreamId("10.0.0.1:12001@mlx5_0", 16);
+    const uint16_t s2 = selectDciStreamId("10.0.0.1:12001@mlx5_0", 16);
+    EXPECT_EQ(s1, s2);
+    EXPECT_LT(s1, 16u);
+
+    // Peers that hash to the SAME DCI index under power-of-two num_dci=4 must
+    // still spread across more than 4 distinct stream_ids under power-of-two
+    // num_streams=16 (a naive hash % 16 would only ever hit 4 streams per DCI).
+    uint64_t dummy_rr = 0;
+    std::set<uint16_t> streams_on_dci0;
+    for (int i = 0; i < 256; ++i) {
+        const std::string peer =
+            "10.0.0." + std::to_string(i) + ":12001@mlx5_0";
+        const size_t dci =
+            selectDciIndex(RdmaDcDciSelection::PEER_HASH, peer, 4, dummy_rr);
+        if (dci == 0) {
+            const uint16_t sid = selectDciStreamId(peer, 16);
+            EXPECT_LT(sid, 16u);
+            streams_on_dci0.insert(sid);
+        }
+    }
+    EXPECT_GT(streams_on_dci0.size(), 8u);
+}
+
+TEST(RdmaDcUnitTest, DciStreamTrackerLifecycleAndEscalation) {
+    DciStreamTracker single(1);
+    EXPECT_FALSE(single.enabled());
+    EXPECT_EQ(single.numStreams(), 1u);
+    EXPECT_FALSE(single.markNeedsReset(0));
+    EXPECT_FALSE(single.hasPendingResets());
+
+    DciStreamTracker tracker(8);
+    EXPECT_TRUE(tracker.enabled());
+    EXPECT_EQ(tracker.numStreams(), 8u);
+    EXPECT_TRUE(tracker.isStreamHealthy(2));
+    EXPECT_TRUE(tracker.isStreamHealthy(5));
+
+    // Post work on stream 2 and stream 5 independently.
+    tracker.onPost(2, 3);
+    tracker.onPost(5, 2);
+    EXPECT_EQ(tracker.inflight(2), 3);
+    EXPECT_EQ(tracker.inflight(5), 2);
+
+    // First WR on stream 2 errors -> stream 2 enters NEEDS_RESET; stream 5
+    // stays completely healthy.
+    tracker.onComplete(2, 1);
+    EXPECT_TRUE(tracker.markNeedsReset(2));
+    EXPECT_FALSE(tracker.markNeedsReset(2));  // idempotent
+    EXPECT_FALSE(tracker.isStreamHealthy(2));
+    EXPECT_TRUE(tracker.isStreamHealthy(5));
+    EXPECT_TRUE(tracker.hasPendingResets());
+    EXPECT_EQ(tracker.pendingResetCount(), 1u);
+
+    // While inflight(2) > 0, processResets must NOT call the reset callback.
+    std::vector<uint16_t> reset_calls;
+    EXPECT_TRUE(tracker.processResets([&](uint16_t sid) -> int {
+        reset_calls.push_back(sid);
+        return 0;
+    }));
+    EXPECT_TRUE(reset_calls.empty());
+    EXPECT_FALSE(tracker.isStreamHealthy(2));
+
+    // Remaining flushed WRs on stream 2 drain to 0 -> reset callback fires and
+    // restores stream 2 to HEALTHY without touching stream 5.
+    tracker.onComplete(2, 2);
+    EXPECT_EQ(tracker.inflight(2), 0);
+    EXPECT_TRUE(tracker.processResets([&](uint16_t sid) -> int {
+        reset_calls.push_back(sid);
+        return 0;
+    }));
+    ASSERT_EQ(reset_calls.size(), 1u);
+    EXPECT_EQ(reset_calls[0], 2u);
+    EXPECT_TRUE(tracker.isStreamHealthy(2));
+    EXPECT_FALSE(tracker.hasPendingResets());
+    EXPECT_EQ(tracker.inflight(5), 2);
+
+    // Partial drain: when two streams need reset and only one has drained to
+    // inflight == 0, processResets resets only the drained stream.
+    tracker.onPost(3, 2);
+    EXPECT_TRUE(tracker.markNeedsReset(2));
+    EXPECT_TRUE(tracker.markNeedsReset(3));
+    EXPECT_EQ(tracker.pendingResetCount(), 2u);
+    reset_calls.clear();
+    EXPECT_TRUE(tracker.processResets([&](uint16_t sid) -> int {
+        reset_calls.push_back(sid);
+        return 0;
+    }));
+    ASSERT_EQ(reset_calls.size(), 1u);
+    EXPECT_EQ(reset_calls[0], 2u);
+    EXPECT_TRUE(tracker.isStreamHealthy(2));
+    EXPECT_FALSE(tracker.isStreamHealthy(3));
+    EXPECT_EQ(tracker.pendingResetCount(), 1u);
+
+    // Drain stream 3 (including underflow clamping and out-of-bounds safety).
+    tracker.onComplete(3, 5);
+    EXPECT_EQ(tracker.inflight(3), 0);
+    EXPECT_FALSE(tracker.markNeedsReset(99));
+    EXPECT_TRUE(tracker.processResets([&](uint16_t sid) -> int {
+        reset_calls.push_back(sid);
+        return 0;
+    }));
+    ASSERT_EQ(reset_calls.size(), 2u);
+    EXPECT_EQ(reset_calls[1], 3u);
+    EXPECT_FALSE(tracker.hasPendingResets());
+
+    // Reset callback failure clears all pending resets and returns false so
+    // the caller escalates to whole-DCI recovery.
+    tracker.onComplete(5, 2);
+    EXPECT_TRUE(tracker.markNeedsReset(2));
+    EXPECT_TRUE(tracker.markNeedsReset(5));
+    EXPECT_EQ(tracker.pendingResetCount(), 2u);
+    EXPECT_FALSE(tracker.processResets([](uint16_t) -> int { return EIO; }));
+    EXPECT_FALSE(tracker.hasPendingResets());
+    EXPECT_TRUE(tracker.isStreamHealthy(2));
+    EXPECT_TRUE(tracker.isStreamHealthy(5));
+}
+
+TEST(RdmaDcUnitTest, DecideDciWcErrorActionMatrix) {
+    // Single-stream DCI: non-flush errors drain whole DCI; flush errors no-op.
+    EXPECT_EQ(decideDciWcErrorAction(false, true, true, false, IBV_QPS_RTS),
+              DciWcErrorAction::kDrainDci);
+    EXPECT_EQ(decideDciWcErrorAction(false, true, true, true, IBV_QPS_ERR),
+              DciWcErrorAction::kNone);
+
+    // Multi-stream DCI in RTS: non-flush error resets only the errored stream.
+    EXPECT_EQ(decideDciWcErrorAction(true, true, true, false, IBV_QPS_RTS),
+              DciWcErrorAction::kResetStream);
+    // Multi-stream DCI moved to ERR (e.g. log_num_errored hit): drain whole
+    // DCI.
+    EXPECT_EQ(decideDciWcErrorAction(true, true, true, false, IBV_QPS_ERR),
+              DciWcErrorAction::kDrainDci);
+    EXPECT_EQ(decideDciWcErrorAction(true, true, false, false, IBV_QPS_ERR),
+              DciWcErrorAction::kDrainDci);
+
+    // Expected flush on an already-errored stream: ignore (no syscall needed).
+    EXPECT_EQ(decideDciWcErrorAction(true, true, false, true, IBV_QPS_RTS),
+              DciWcErrorAction::kNone);
+    // Unexpected flush on a healthy stream: reset stream if QP is still RTS,
+    // or escalate to whole-DCI drain if QP moved to ERR.
+    EXPECT_EQ(decideDciWcErrorAction(true, true, true, true, IBV_QPS_RTS),
+              DciWcErrorAction::kResetStream);
+    EXPECT_EQ(decideDciWcErrorAction(true, true, true, true, IBV_QPS_ERR),
+              DciWcErrorAction::kDrainDci);
+
+    // Already-recovering DCI: flush ignored, non-flush idempotently requests
+    // drain.
+    EXPECT_EQ(decideDciWcErrorAction(true, false, true, true, IBV_QPS_ERR),
+              DciWcErrorAction::kNone);
+    EXPECT_EQ(decideDciWcErrorAction(true, false, true, false, IBV_QPS_ERR),
+              DciWcErrorAction::kDrainDci);
+}
+
 #ifndef USE_MLX5DV
 TEST(RdmaDcBuildModeTest, ConstructReturnsNotImplementedWhenDisabled) {
     auto plugin = std::make_shared<InMemoryMetadataPlugin>();
@@ -1692,6 +1954,219 @@ TEST(RdmaDcHardwareTest, MismatchedDcKeyFailsAndRecovers) {
 
     engine.unregisterLocalMemory(buf.data());
     engine.freeEngine();
+}
+
+TEST(RdmaDcHardwareTest, MultiStreamDciDisableAndStreamErrorIsolation) {
+    const auto devices = discoverUsableDcDevices();
+    if (devices.empty()) {
+        GTEST_SKIP() << "No usable mlx5 RDMA DC device found";
+    }
+
+    // Sub-case 1: MC_RDMA_DC_NUM_DCI_STREAMS=1 explicitly forces single-stream
+    // DCI even on devices that support multi-stream DCI.
+    {
+        GlobalConfigGuard config_guard;
+        EnvVarScope use_dc("MC_USE_RDMA_DC");
+        EnvVarScope num_dci("MC_RDMA_DC_NUM_DCI");
+        EnvVarScope num_streams("MC_RDMA_DC_NUM_DCI_STREAMS");
+        use_dc.set("1");
+        num_dci.set("1");
+        num_streams.set("1");
+        loadGlobalConfig(globalConfig());
+
+        auto engine = std::make_unique<TransferEngine>(false);
+        ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1"), 0);
+        std::string mat = makeNicMatrixJson(devices[0]);
+        void *args[2] = {const_cast<char *>(mat.c_str()), nullptr};
+        auto *rdma = dynamic_cast<RdmaTransport *>(
+            engine->installTransport("rdma", args));
+        ASSERT_NE(rdma, nullptr);
+        ASSERT_FALSE(rdma->getContextList().empty());
+        auto ctx = rdma->getContextList()[0];
+        ASSERT_TRUE(ctx->dcEnabled());
+        EXPECT_FALSE(ctx->dcContext()->dciStreamsEnabled());
+        EXPECT_EQ(ctx->dcContext()->dciStreamCount(), 1u);
+    }
+
+    // Sub-case 2: Single worker with a single multi-stream DCI QP serving two
+    // distinct target engines mapped to different stream_ids; a bad dc_key on
+    // peer1 triggers stream-level reset without tearing down the DCI QP while
+    // peer2 continues transferring over the same DCI QP.
+    {
+        GlobalConfigGuard config_guard;
+        EnvVarScope use_dc("MC_USE_RDMA_DC");
+        EnvVarScope workers_env("MC_WORKERS_PER_CTX");
+        EnvVarScope num_dci("MC_RDMA_DC_NUM_DCI");
+        EnvVarScope num_streams("MC_RDMA_DC_NUM_DCI_STREAMS");
+        EnvVarScope retry_cnt_env("MC_RETRY_CNT");
+        use_dc.set("1");
+        workers_env.set("1");
+        num_dci.set("1");
+        num_streams.set("8");
+        retry_cnt_env.set("2");
+        loadGlobalConfig(globalConfig());
+
+        const size_t kBufSize = 64 * 1024;
+        MappedBuffer buf_init(kBufSize);
+        MappedBuffer buf_p1(kBufSize);
+        MappedBuffer buf_p2(kBufSize);
+        ASSERT_NE(buf_init.data(), nullptr);
+        ASSERT_NE(buf_p1.data(), nullptr);
+        ASSERT_NE(buf_p2.data(), nullptr);
+
+        auto initiator = std::make_unique<TransferEngine>(false);
+        auto peer1 = std::make_unique<TransferEngine>(false);
+        ASSERT_EQ(initiator->init(P2PHANDSHAKE, "127.0.0.1"), 0);
+        ASSERT_EQ(peer1->init(P2PHANDSHAKE, "127.0.0.1"), 0);
+
+        std::string mat = makeNicMatrixJson(devices[0]);
+        void *args[2] = {const_cast<char *>(mat.c_str()), nullptr};
+        auto *rdma_init = dynamic_cast<RdmaTransport *>(
+            initiator->installTransport("rdma", args));
+        ASSERT_NE(rdma_init, nullptr);
+        ASSERT_NE(peer1->installTransport("rdma", args), nullptr);
+
+        auto ctx_init = rdma_init->getContextList()[0];
+        ASSERT_TRUE(ctx_init->dcEnabled());
+        if (!ctx_init->dcContext()->dciStreamsEnabled()) {
+            GTEST_SKIP() << "mlx5 device " << devices[0]
+                         << " does not support DCI streams";
+        }
+        const uint16_t stream_count = ctx_init->dcContext()->dciStreamCount();
+        EXPECT_GE(stream_count, 2u);
+
+        const std::string peer1_nic =
+            peer1->getLocalIpAndPort() + "@" + devices[0];
+        const uint16_t peer1_stream =
+            selectDciStreamId(peer1_nic, stream_count);
+
+        // Pick a second peer whose ephemeral address hashes to a different
+        // stream_id so both peers genuinely exercise distinct DCI streams on
+        // the single DCI QP.
+        std::unique_ptr<TransferEngine> peer2;
+        std::vector<std::unique_ptr<TransferEngine>> discarded_peers;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            auto candidate = std::make_unique<TransferEngine>(false);
+            ASSERT_EQ(candidate->init(P2PHANDSHAKE, "127.0.0.1"), 0);
+            const std::string cand_nic =
+                candidate->getLocalIpAndPort() + "@" + devices[0];
+            if (selectDciStreamId(cand_nic, stream_count) != peer1_stream) {
+                ASSERT_NE(candidate->installTransport("rdma", args), nullptr);
+                peer2 = std::move(candidate);
+                break;
+            }
+            discarded_peers.push_back(std::move(candidate));
+        }
+        discarded_peers.clear();
+        ASSERT_NE(peer2, nullptr)
+            << "Failed to allocate a second peer with a distinct DCI stream_id";
+
+        ASSERT_EQ(
+            initiator->registerLocalMemory(buf_init.data(), kBufSize, "cpu:0"),
+            0);
+        ASSERT_EQ(peer1->registerLocalMemory(buf_p1.data(), kBufSize, "cpu:0"),
+                  0);
+        ASSERT_EQ(peer2->registerLocalMemory(buf_p2.data(), kBufSize, "cpu:0"),
+                  0);
+
+        SegmentHandle seg1 = initiator->openSegment(peer1->getLocalIpAndPort());
+        SegmentHandle seg2 = initiator->openSegment(peer2->getLocalIpAndPort());
+        ASSERT_GE(seg1, 0);
+        ASSERT_GE(seg2, 0);
+
+        auto desc1 = initiator->getMetadata()->getSegmentDescByID(seg1);
+        auto desc2 = initiator->getMetadata()->getSegmentDescByID(seg2);
+        ASSERT_NE(desc1, nullptr);
+        ASSERT_NE(desc2, nullptr);
+
+        auto *src = static_cast<uint8_t *>(buf_init.data());
+        auto *dst1 = static_cast<uint8_t *>(buf_p1.data());
+        auto *dst2 = static_cast<uint8_t *>(buf_p2.data());
+        for (size_t i = 0; i < 4096; ++i) {
+            src[i] = static_cast<uint8_t>((i * 5 + 3) & 0xff);
+            dst1[i] = 0;
+            dst2[i] = 0;
+        }
+
+        // Baseline writes to both peers over the single multi-stream DCI.
+        auto b_ok = initiator->allocateBatchID(2);
+        TransferRequest req1{};
+        req1.opcode = TransferRequest::WRITE;
+        req1.length = 4096;
+        req1.source = src;
+        req1.target_id = seg1;
+        req1.target_offset = desc1->buffers[0].addr;
+        TransferRequest req2 = req1;
+        req2.target_id = seg2;
+        req2.target_offset = desc2->buffers[0].addr;
+        ASSERT_TRUE(initiator->submitTransfer(b_ok, {req1, req2}).ok());
+        waitTransferDone(*initiator, b_ok, 2);
+        EXPECT_EQ(std::memcmp(src, dst1, 4096), 0);
+        EXPECT_EQ(std::memcmp(src, dst2, 4096), 0);
+
+        // Tamper peer1's dc_key -> transfer to peer1 fails, triggers stream
+        // reset, and subsequent transfers to peer2 (and peer1 after restoring
+        // dc_key) succeed.
+        std::memset(dst1, 0, 4096);
+        std::memset(dst2, 0, 4096);
+        const uint64_t orig_key1 = desc1->devices[0].dc_key;
+        desc1->devices[0].dc_key =
+            (orig_key1 == 1ULL) ? 2ULL : (orig_key1 ^ 0x1ULL);
+        ctx_init->dcContext()->invalidateAllPeers();
+
+        const uint64_t stream_resets_before =
+            ctx_init->dcContext()->dciStreamResetCount();
+        const uint64_t full_resets_before =
+            ctx_init->dcContext()->dciFullResetCount();
+
+        auto b_fail = initiator->allocateBatchID(1);
+        ASSERT_TRUE(initiator->submitTransfer(b_fail, {req1}).ok());
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        TransferStatus st{};
+        while (std::chrono::steady_clock::now() < deadline) {
+            Status s = initiator->getTransferStatus(b_fail, 0, st);
+            ASSERT_TRUE(s.ok()) << s.ToString();
+            if (st.s == TransferStatusEnum::FAILED ||
+                st.s == TransferStatusEnum::COMPLETED) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(st.s, TransferStatusEnum::FAILED);
+        const Status free_fail = initiator->freeBatchID(b_fail);
+        EXPECT_TRUE(free_fail.ok() || free_fail.IsBatchCleanupDeferred())
+            << free_fail.ToString();
+
+        // Healthy peer2 succeeds on the same DCI.
+        auto b_p2 = initiator->allocateBatchID(1);
+        ASSERT_TRUE(initiator->submitTransfer(b_p2, {req2}).ok());
+        waitTransferDone(*initiator, b_p2);
+        EXPECT_EQ(std::memcmp(src, dst2, 4096), 0);
+
+        // When hardware supports errored-stream isolation (log_errored >= 1),
+        // verify recovery used stream-level reset without a whole-DCI reset.
+        if (ctx_init->dcContext()->dciStreamLogErrored() >= 1) {
+            EXPECT_GT(ctx_init->dcContext()->dciStreamResetCount(),
+                      stream_resets_before);
+            EXPECT_EQ(ctx_init->dcContext()->dciFullResetCount(),
+                      full_resets_before);
+        }
+
+        // Restoring peer1's dc_key allows peer1's stream to succeed again.
+        desc1->devices[0].dc_key = orig_key1;
+        ctx_init->dcContext()->invalidateAllPeers();
+        auto b_p1 = initiator->allocateBatchID(1);
+        ASSERT_TRUE(initiator->submitTransfer(b_p1, {req1}).ok());
+        waitTransferDone(*initiator, b_p1);
+        EXPECT_EQ(std::memcmp(src, dst1, 4096), 0);
+
+        initiator->closeSegment(seg1);
+        initiator->closeSegment(seg2);
+        initiator->unregisterLocalMemory(buf_init.data());
+        peer1->unregisterLocalMemory(buf_p1.data());
+        peer2->unregisterLocalMemory(buf_p2.data());
+    }
 }
 
 int main(int argc, char **argv) {

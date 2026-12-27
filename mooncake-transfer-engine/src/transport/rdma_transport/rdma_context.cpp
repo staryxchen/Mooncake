@@ -466,7 +466,13 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
         LOG(INFO) << "RDMA DC enabled on " << device_name_
                   << ": dct_num=" << dctNum() << ", dc_key=0x" << std::hex
                   << dcKey() << std::dec
-                  << ", dci_per_worker=" << config.rdma_dc_num_dci;
+                  << ", dci_per_worker=" << config.rdma_dc_num_dci
+                  << ", dci_streams=" << dc_context_->dciStreamCount()
+                  << " (log_concurrent="
+                  << static_cast<int>(dc_context_->dciStreamLogConcurrent())
+                  << ", log_errored="
+                  << static_cast<int>(dc_context_->dciStreamLogErrored())
+                  << ")";
     }
 
     return 0;

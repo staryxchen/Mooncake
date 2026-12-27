@@ -1066,6 +1066,31 @@ void loadGlobalConfig(GlobalConfig& config) {
                          << val;
         }
     }
+    if (const char* val = std::getenv("MC_RDMA_DC_NUM_DCI_STREAMS")) {
+        std::string token = trim_dc_token(val);
+        bool valid = !token.empty() && token[0] != '-';
+        size_t idx = (valid && token[0] == '+') ? 1 : 0;
+        if (idx >= token.size()) valid = false;
+        uint64_t parsed = 0;
+        for (; valid && idx < token.size(); ++idx) {
+            if (token[idx] < '0' || token[idx] > '9') {
+                valid = false;
+                break;
+            }
+            parsed = parsed * 10 + static_cast<uint64_t>(token[idx] - '0');
+            if (parsed > 256) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid && parsed <= 256) {
+            config.rdma_dc_num_dci_streams = static_cast<size_t>(parsed);
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_NUM_DCI_STREAMS: expected "
+                            "integer in [0, 256], got: "
+                         << val;
+        }
+    }
     if (const char* val = std::getenv("MC_RDMA_DC_DCI_SELECTION")) {
         std::string lower = to_lower_ascii(trim_dc_token(val));
         if (lower == "peer_hash") {
@@ -1190,6 +1215,10 @@ void dumpGlobalConfig() {
               << (config.rdma_notify_oob_fallback ? "true" : "false");
     LOG(INFO) << "use_rdma_dc = " << (config.use_rdma_dc ? "true" : "false");
     LOG(INFO) << "rdma_dc_num_dci = " << config.rdma_dc_num_dci;
+    LOG(INFO) << "rdma_dc_num_dci_streams = "
+              << (config.rdma_dc_num_dci_streams == 0
+                      ? std::string("auto")
+                      : std::to_string(config.rdma_dc_num_dci_streams));
     LOG(INFO) << "rdma_dc_dci_selection = "
               << (config.rdma_dc_dci_selection ==
                           RdmaDcDciSelection::ROUND_ROBIN

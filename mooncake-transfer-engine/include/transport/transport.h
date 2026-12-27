@@ -251,6 +251,7 @@ class Transport {
                 void *dc_target;  // Resolved DcPeerTarget* when DC mode is used
                 RdmaCompletionToken auto_gid_token;
                 int qp_index;
+                uint16_t dci_stream_id;
             } rdma;
             struct {
                 uint64_t dest_addr;
