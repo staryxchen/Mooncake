@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -39,12 +40,17 @@
 
 #include "common.h"
 #include "config.h"
+#ifdef WITH_METRICS
+#include "rail_metrics.h"
+#endif
 #include "rdma_test_peers.h"
 #include "transfer_engine.h"
 #include "transfer_metadata.h"
 #include "transfer_metadata_plugin.h"
+#include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_transport/rdma_transport.h"
+#include "transport/rdma_transport/worker_pool.h"
 
 using namespace mooncake;
 
@@ -1374,6 +1380,556 @@ TEST(RdmaDcBuildModeTest, ConstructReturnsNotImplementedWhenDisabled) {
 }
 #endif
 
+TEST(RdmaDcPeerCacheTest, BatchPostAndCompleteAccounting) {
+    int created = 0;
+    int destroyed = 0;
+    DcPeerCache cache(
+        [&](const DcPeerKey &, const ibv_gid &) -> ibv_ah * {
+            return fakeAhHandle(static_cast<uintptr_t>(++created));
+        },
+        [&](ibv_ah *) -> int {
+            ++destroyed;
+            return 0;
+        });
+
+    DcPeerKey key{1, "00:00:00:00:00:00:00:00:00:00:ff:ff:0a:00:00:01", 10, 99,
+                  0};
+    ibv_gid gid{};
+    DcPeerTarget *target =
+        cache.getOrResolve("peerA:1234@mlx5_0", key, gid, nullptr, 1);
+    ASSERT_NE(target, nullptr);
+
+    cache.onPostBatch(target, 5);
+    EXPECT_EQ(target->inflight, 5u);
+
+    cache.onCompleteBatch(target, 3);
+    EXPECT_EQ(target->inflight, 2u);
+    EXPECT_EQ(destroyed, 0);
+
+    cache.invalidatePeer("peerA:1234@mlx5_0");
+    EXPECT_EQ(cache.activeCount(), 0u);
+    EXPECT_EQ(cache.retiredCount(), 1u);
+    EXPECT_EQ(destroyed, 0);
+
+    cache.onCompleteBatch(target, 2);
+    EXPECT_EQ(cache.retiredCount(), 0u);
+    EXPECT_EQ(destroyed, 1);
+}
+
+#ifdef USE_MLX5DV
+namespace mooncake {
+class WorkerPoolTestPeer {
+   public:
+    static void stopWorkers(WorkerPool &pool) {
+        if (!pool.workers_running_.load(std::memory_order_acquire)) return;
+        {
+            std::lock_guard<std::mutex> lock(pool.cond_mutex_);
+            pool.workers_running_.store(false, std::memory_order_release);
+            pool.cond_var_.notify_all();
+        }
+        for (auto &entry : pool.worker_thread_) {
+            if (entry.joinable()) entry.join();
+        }
+    }
+
+    static int performPollCq(WorkerPool &pool, int thread_id = 0) {
+        return pool.performPollCq(thread_id);
+    }
+
+    static size_t postedSlicesCount(WorkerPool &pool) {
+        std::lock_guard<std::mutex> lock(pool.posted_slices_mutex_);
+        return pool.posted_slices_.size();
+    }
+};
+}  // namespace mooncake
+
+namespace {
+
+struct FakeDcWrRecord {
+    uint64_t wr_id{0};
+    unsigned int wr_flags{0};
+    uint32_t dctn{0};
+    uint64_t dc_key{0};
+    ibv_ah *ah{nullptr};
+};
+
+struct FakeDciQp {
+    struct VerbsHandles {
+        ibv_qp_ex qpx{};
+        mlx5dv_qp_ex mqpx{};
+        FakeDciQp *owner{nullptr};
+    };
+
+    VerbsHandles handles{};
+    int complete_rc{0};
+    int start_calls{0};
+    int complete_calls{0};
+    std::vector<FakeDcWrRecord> records;
+    std::vector<FakeDcWrRecord> pending;
+
+    FakeDciQp() {
+        handles.owner = this;
+        handles.qpx.wr_start = [](ibv_qp_ex *q) {
+            auto *self = reinterpret_cast<VerbsHandles *>(q)->owner;
+            ++self->start_calls;
+            self->pending.clear();
+        };
+        handles.qpx.wr_complete = [](ibv_qp_ex *q) -> int {
+            auto *self = reinterpret_cast<VerbsHandles *>(q)->owner;
+            ++self->complete_calls;
+            if (self->complete_rc != 0) {
+                self->pending.clear();
+                return self->complete_rc;
+            }
+            self->records.insert(self->records.end(), self->pending.begin(),
+                                 self->pending.end());
+            self->pending.clear();
+            return 0;
+        };
+        handles.qpx.wr_rdma_write = [](ibv_qp_ex *q, uint32_t, uint64_t) {
+            auto *self = reinterpret_cast<VerbsHandles *>(q)->owner;
+            FakeDcWrRecord rec{};
+            rec.wr_id = q->wr_id;
+            rec.wr_flags = q->wr_flags;
+            self->pending.push_back(rec);
+        };
+        handles.qpx.wr_rdma_read = [](ibv_qp_ex *q, uint32_t, uint64_t) {
+            auto *self = reinterpret_cast<VerbsHandles *>(q)->owner;
+            FakeDcWrRecord rec{};
+            rec.wr_id = q->wr_id;
+            rec.wr_flags = q->wr_flags;
+            self->pending.push_back(rec);
+        };
+        handles.qpx.wr_set_sge = [](ibv_qp_ex *, uint32_t, uint64_t, uint32_t) {
+        };
+
+        handles.mqpx.wr_set_dc_addr = [](mlx5dv_qp_ex *m, ibv_ah *ah,
+                                         uint32_t dctn, uint64_t dc_key) {
+            auto *h = reinterpret_cast<VerbsHandles *>(
+                reinterpret_cast<char *>(m) - offsetof(VerbsHandles, mqpx));
+            auto *self = h->owner;
+            if (!self->pending.empty()) {
+                self->pending.back().ah = ah;
+                self->pending.back().dctn = dctn;
+                self->pending.back().dc_key = dc_key;
+            }
+        };
+    }
+};
+
+struct FakePollVerbs : ibv_context {
+    std::vector<ibv_wc> queued_wcs;
+};
+
+struct FakeDcHarness {
+    std::shared_ptr<InMemoryMetadataPlugin> plugin;
+    std::shared_ptr<TestableTransferMetadata> metadata;
+    std::unique_ptr<RdmaTransport> transport;
+    std::shared_ptr<RdmaContext> context;
+    FakePollVerbs verbs{};
+    ibv_cq cq{};
+    std::shared_ptr<WorkerPool> worker_pool;
+    std::vector<std::unique_ptr<FakeDciQp>> fake_dcis;
+    int ah_created{0};
+    int ah_destroyed{0};
+
+    void reset() {
+        if (worker_pool) {
+            WorkerPoolTestPeer::stopWorkers(*worker_pool);
+        }
+        if (context) {
+            RdmaContextTestPeer::bindWorkerPool(*context, nullptr);
+            RdmaContextTestPeer::bindDcContext(*context, nullptr);
+            RdmaContextTestPeer::clearCompletionQueues(*context);
+            context.reset();
+        }
+        worker_pool.reset();
+        transport.reset();
+        metadata.reset();
+        plugin.reset();
+        fake_dcis.clear();
+        verbs.queued_wcs.clear();
+        cq = {};
+    }
+
+    void init(size_t num_dci, int max_wr_depth) {
+        reset();
+        plugin = std::make_shared<InMemoryMetadataPlugin>();
+        metadata = std::make_shared<TestableTransferMetadata>(plugin);
+        transport = std::make_unique<RdmaTransport>();
+        RdmaTransportTestPeer::bindMetadata(*transport, metadata,
+                                            "dc-local:10000");
+
+        context = std::make_shared<RdmaContext>(*transport, "mlx5_0");
+        verbs.ops.poll_cq = [](ibv_cq *c, int num_entries, ibv_wc *wc) -> int {
+            auto *v = static_cast<FakePollVerbs *>(c->context);
+            int n = std::min<int>(num_entries,
+                                  static_cast<int>(v->queued_wcs.size()));
+            for (int i = 0; i < n; ++i) {
+                wc[i] = v->queued_wcs[static_cast<size_t>(i)];
+            }
+            v->queued_wcs.erase(v->queued_wcs.begin(),
+                                v->queued_wcs.begin() + n);
+            return n;
+        };
+        cq.context = &verbs;
+        RdmaContextTestPeer::bindFakeCompletionQueue(*context, &cq);
+        RdmaContextTestPeer::bindEndpointStore(
+            *context, std::make_shared<SIEVEEndpointStore>(8));
+        RdmaTransportTestPeer::addContext(*transport, context);
+
+        auto dc = std::make_unique<RdmaDcContext>(*context);
+        std::vector<std::pair<void *, void *>> dci_ptrs;
+        for (size_t d = 0; d < num_dci; ++d) {
+            fake_dcis.push_back(std::make_unique<FakeDciQp>());
+            dci_ptrs.emplace_back(&fake_dcis.back()->handles.qpx,
+                                  &fake_dcis.back()->handles.mqpx);
+        }
+        dc->testOnlySetupFakeWorkers(
+            1, max_wr_depth, dci_ptrs,
+            [this](const DcPeerKey &, const ibv_gid &) -> ibv_ah * {
+                return fakeAhHandle(static_cast<uintptr_t>(++ah_created));
+            },
+            [this](ibv_ah *) -> int {
+                ++ah_destroyed;
+                return 0;
+            });
+        RdmaContextTestPeer::bindDcContext(*context, std::move(dc));
+
+        // Suppress transient EBADF logs from monitorWorker before it stops
+        // because this hardware-free context has event_fd_ == -1.
+        const int saved_minloglevel = FLAGS_minloglevel;
+        FLAGS_minloglevel = google::GLOG_FATAL;
+        worker_pool = std::make_shared<WorkerPool>(*context);
+        WorkerPoolTestPeer::stopWorkers(*worker_pool);
+        FLAGS_minloglevel = saved_minloglevel;
+        RdmaContextTestPeer::bindWorkerPool(*context, worker_pool);
+    }
+
+    DcPeerTarget *seedPeer(const std::string &peer_nic_path, SegmentID seg_id,
+                           uint32_t dctn, uint64_t dc_key,
+                           RailCounters *rail_counters = nullptr) {
+        auto *cache = context->dcContext()->testOnlyPeerCache(0);
+        DcPeerKey key{1, "00:00:00:00:00:00:00:00:00:00:ff:ff:0a:00:00:01",
+                      dctn, dc_key, 0};
+        ibv_gid gid{};
+        return cache->getOrResolve(peer_nic_path, key, gid, rail_counters,
+                                   seg_id);
+    }
+
+    ~FakeDcHarness() { reset(); }
+};
+
+}  // namespace
+
+TEST(RdmaDcSelectiveSignalingTest, SubmitPostSendSignalingFlagsAndRollback) {
+    GlobalConfigGuard guard;
+    globalConfig().max_cqe = 256;
+    globalConfig().rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
+
+    FakeDcHarness h;
+    h.init(/*num_dci=*/2, /*max_wr_depth=*/16);
+    auto *dc = h.context->dcContext();
+    const std::string peer = "peer-a:10000@mlx5_0";
+    DcPeerTarget *target = h.seedPeer(peer, 1, 101, 0xaaaULL);
+    ASSERT_NE(target, nullptr);
+
+    // 1. Interval=1 (default): every WR signaled, posted_fifo untouched.
+    globalConfig().rdma_signal_interval = 1;
+    std::vector<Transport::Slice> legacy_slices(4);
+    std::vector<Transport::Slice *> list, failed;
+    for (auto &s : legacy_slices) {
+        s.target_id = 1;
+        s.opcode = Transport::TransferRequest::WRITE;
+        s.length = 64;
+        list.push_back(&s);
+    }
+    ASSERT_EQ(dc->submitPostSend(0, peer, list, failed), 0);
+    EXPECT_TRUE(list.empty());
+    EXPECT_TRUE(failed.empty());
+    const size_t primary_dci =
+        static_cast<size_t>(legacy_slices[0].rdma.qp_index);
+    ASSERT_EQ(h.fake_dcis[primary_dci]->records.size(), 4u);
+    for (const auto &rec : h.fake_dcis[primary_dci]->records) {
+        EXPECT_EQ(rec.wr_flags, static_cast<unsigned int>(IBV_SEND_SIGNALED));
+    }
+    EXPECT_EQ(dc->testOnlyDciFifoSize(0, primary_dci), 0u);
+
+    // Reset accounting for interval > 1 tests.
+    h.init(/*num_dci=*/2, /*max_wr_depth=*/16);
+    dc = h.context->dcContext();
+    target = h.seedPeer(peer, 1, 101, 0xaaaULL);
+    ASSERT_NE(target, nullptr);
+
+    // 2. Interval=4, PEER_HASH, 6 slices: indices 3 and 5 (tail) signaled.
+    globalConfig().rdma_signal_interval = 4;
+    std::vector<Transport::Slice> batch(6);
+    list.clear();
+    failed.clear();
+    for (auto &s : batch) {
+        s.target_id = 1;
+        s.opcode = Transport::TransferRequest::WRITE;
+        s.length = 128;
+        list.push_back(&s);
+    }
+    ASSERT_EQ(dc->submitPostSend(0, peer, list, failed), 0);
+    EXPECT_TRUE(list.empty());
+    EXPECT_TRUE(failed.empty());
+    const size_t dci = static_cast<size_t>(batch[0].rdma.qp_index);
+    ASSERT_EQ(h.fake_dcis[dci]->records.size(), 6u);
+    EXPECT_EQ(h.fake_dcis[dci]->records[0].wr_flags, 0u);
+    EXPECT_EQ(h.fake_dcis[dci]->records[1].wr_flags, 0u);
+    EXPECT_EQ(h.fake_dcis[dci]->records[2].wr_flags, 0u);
+    EXPECT_EQ(h.fake_dcis[dci]->records[3].wr_flags,
+              static_cast<unsigned int>(IBV_SEND_SIGNALED));
+    EXPECT_EQ(h.fake_dcis[dci]->records[4].wr_flags, 0u);
+    EXPECT_EQ(h.fake_dcis[dci]->records[5].wr_flags,
+              static_cast<unsigned int>(IBV_SEND_SIGNALED));
+    EXPECT_EQ(dc->testOnlyDciFifoSize(0, dci), 6u);
+    EXPECT_EQ(dc->testOnlyDciWrDepth(0, dci), 6);
+    EXPECT_EQ(h.context->cqOutstandingCount(0)->load(), 6);
+    EXPECT_EQ(target->inflight, 6u);
+
+    // 3. Single-slice batch is always signaled (chain tail invariant).
+    Transport::Slice single{};
+    single.target_id = 1;
+    single.opcode = Transport::TransferRequest::READ;
+    single.length = 64;
+    list = {&single};
+    ASSERT_EQ(dc->submitPostSend(0, peer, list, failed), 0);
+    ASSERT_EQ(h.fake_dcis[dci]->records.size(), 7u);
+    EXPECT_EQ(h.fake_dcis[dci]->records[6].wr_flags,
+              static_cast<unsigned int>(IBV_SEND_SIGNALED));
+    EXPECT_EQ(dc->testOnlyDciFifoSize(0, dci), 7u);
+
+    // 4. ROUND_ROBIN striping across 2 DCIs: each DCI signals its own period
+    //    and chain tail independently.
+    h.init(/*num_dci=*/2, /*max_wr_depth=*/16);
+    dc = h.context->dcContext();
+    target = h.seedPeer(peer, 1, 101, 0xaaaULL);
+    ASSERT_NE(target, nullptr);
+    globalConfig().rdma_dc_dci_selection = RdmaDcDciSelection::ROUND_ROBIN;
+    globalConfig().rdma_signal_interval = 4;
+
+    std::vector<Transport::Slice> rr_batch(10);
+    list.clear();
+    failed.clear();
+    for (auto &s : rr_batch) {
+        s.target_id = 1;
+        s.opcode = Transport::TransferRequest::WRITE;
+        s.length = 256;
+        list.push_back(&s);
+    }
+    ASSERT_EQ(dc->submitPostSend(0, peer, list, failed), 0);
+    for (size_t d = 0; d < 2; ++d) {
+        ASSERT_EQ(h.fake_dcis[d]->records.size(), 5u);
+        EXPECT_EQ(h.fake_dcis[d]->records[0].wr_flags, 0u);
+        EXPECT_EQ(h.fake_dcis[d]->records[1].wr_flags, 0u);
+        EXPECT_EQ(h.fake_dcis[d]->records[2].wr_flags, 0u);
+        EXPECT_EQ(h.fake_dcis[d]->records[3].wr_flags,
+                  static_cast<unsigned int>(IBV_SEND_SIGNALED));
+        EXPECT_EQ(h.fake_dcis[d]->records[4].wr_flags,
+                  static_cast<unsigned int>(IBV_SEND_SIGNALED));
+        EXPECT_EQ(dc->testOnlyDciFifoSize(0, d), 5u);
+        EXPECT_EQ(dc->testOnlyDciWrDepth(0, d), 5);
+    }
+
+    // 5. ibv_wr_complete failure rolls back cleanly without polluting FIFO or
+    //    posted_slices_ tracking.
+    h.init(/*num_dci=*/1, /*max_wr_depth=*/16);
+    dc = h.context->dcContext();
+    target = h.seedPeer(peer, 1, 101, 0xaaaULL);
+    ASSERT_NE(target, nullptr);
+    globalConfig().track_rdma_posted_slices = true;
+    h.fake_dcis[0]->complete_rc = EIO;
+    std::vector<Transport::Slice> fail_batch(4);
+    list.clear();
+    failed.clear();
+    for (auto &s : fail_batch) {
+        s.target_id = 1;
+        s.opcode = Transport::TransferRequest::WRITE;
+        s.length = 64;
+        list.push_back(&s);
+    }
+    EXPECT_EQ(dc->submitPostSend(0, peer, list, failed), ERR_ENDPOINT);
+    EXPECT_TRUE(list.empty());
+    EXPECT_EQ(failed.size(), 4u);
+    EXPECT_EQ(dc->testOnlyDciFifoSize(0, 0), 0u);
+    EXPECT_EQ(dc->testOnlyDciWrDepth(0, 0), 0);
+    EXPECT_EQ(h.context->cqOutstandingCount(0)->load(), 0);
+    EXPECT_EQ(WorkerPoolTestPeer::postedSlicesCount(*h.worker_pool), 0u);
+    EXPECT_EQ(target->inflight, 0u);
+    EXPECT_TRUE(dc->hasPendingRecovery(0));
+}
+
+TEST(RdmaDcSelectiveSignalingTest, PollCqFifoMultiPeerMetricsAndErrorRecovery) {
+    GlobalConfigGuard guard;
+    globalConfig().max_cqe = 256;
+    globalConfig().rdma_signal_interval = 4;
+    globalConfig().rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
+    globalConfig().track_rdma_posted_slices = true;
+
+    FakeDcHarness h;
+    h.init(/*num_dci=*/1, /*max_wr_depth=*/16);
+    auto *dc = h.context->dcContext();
+
+    const std::string peer_a = "peer-a:10000@mlx5_0";
+    const std::string peer_b = "peer-b:10000@mlx5_0";
+#ifdef WITH_METRICS
+    RailCounters rail_a{};
+    RailCounters rail_b{};
+    RailCounters *rail_a_ptr = &rail_a;
+    RailCounters *rail_b_ptr = &rail_b;
+#else
+    RailCounters *rail_a_ptr = nullptr;
+    RailCounters *rail_b_ptr = nullptr;
+#endif
+
+    DcPeerTarget *target_a = h.seedPeer(peer_a, 1, 201, 0x111ULL, rail_a_ptr);
+    DcPeerTarget *target_b = h.seedPeer(peer_b, 2, 202, 0x222ULL, rail_b_ptr);
+    ASSERT_NE(target_a, nullptr);
+    ASSERT_NE(target_b, nullptr);
+
+    // Post 2 slices to peer A and 2 slices to peer B onto the same DCI 0.
+    Transport::TransferTask task_a{};
+    Transport::TransferTask task_b{};
+    task_a.slice_count = 2;
+    task_b.slice_count = 2;
+    Transport::Slice slices[4]{};
+    for (int i = 0; i < 4; ++i) {
+        slices[i].opcode = Transport::TransferRequest::WRITE;
+        slices[i].length = static_cast<size_t>((i + 1) * 100);
+        slices[i].peer_nic_path = (i < 2) ? peer_a : peer_b;
+        slices[i].target_id = (i < 2) ? 1 : 2;
+        slices[i].task = (i < 2) ? &task_a : &task_b;
+        slices[i].rdma.max_retry_cnt = 1;
+    }
+
+    std::vector<Transport::Slice *> list_a{&slices[0], &slices[1]};
+    std::vector<Transport::Slice *> list_b{&slices[2], &slices[3]};
+    std::vector<Transport::Slice *> failed;
+    ASSERT_EQ(dc->submitPostSend(0, peer_a, list_a, failed), 0);
+    ASSERT_EQ(dc->submitPostSend(0, peer_b, list_b, failed), 0);
+    ASSERT_EQ(dc->testOnlyDciFifoSize(0, 0), 4u);
+    ASSERT_EQ(dc->testOnlyDciWrDepth(0, 0), 4);
+    ASSERT_EQ(h.context->cqOutstandingCount(0)->load(), 4);
+    ASSERT_EQ(WorkerPoolTestPeer::postedSlicesCount(*h.worker_pool), 4u);
+
+    // Retire peer A while its slices are still in-flight; AH must stay alive
+    // until the signaled CQE retires peer A's slices from the FIFO.
+    dc->testOnlyPeerCache(0)->invalidatePeer(peer_a);
+    EXPECT_EQ(h.ah_destroyed, 0);
+    EXPECT_EQ(dc->testOnlyPeerCache(0)->retiredCount(), 1u);
+
+    // Poll a single signaled SUCCESS CQE for slices[3]: retires all 4 slices
+    // across both peers.
+    ibv_wc cqe{};
+    cqe.wr_id = reinterpret_cast<uint64_t>(&slices[3]);
+    cqe.status = IBV_WC_SUCCESS;
+    h.verbs.queued_wcs.push_back(cqe);
+    EXPECT_EQ(WorkerPoolTestPeer::performPollCq(*h.worker_pool, 0), 1);
+
+    EXPECT_EQ(dc->testOnlyDciFifoSize(0, 0), 0u);
+    EXPECT_EQ(dc->testOnlyDciWrDepth(0, 0), 0);
+    EXPECT_EQ(h.context->cqOutstandingCount(0)->load(), 0);
+    EXPECT_EQ(WorkerPoolTestPeer::postedSlicesCount(*h.worker_pool), 0u);
+    EXPECT_EQ(h.ah_destroyed, 1);
+    EXPECT_EQ(dc->testOnlyPeerCache(0)->retiredCount(), 0u);
+    EXPECT_EQ(target_b->inflight, 0u);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(slices[i].status, Transport::Slice::SUCCESS);
+        EXPECT_EQ(slices[i].rdma.dc_target, nullptr);
+    }
+#ifdef WITH_METRICS
+    EXPECT_EQ(rail_a.completions.load(), 2u);
+    EXPECT_EQ(rail_a.bytes.load(), 300u);  // 100 + 200
+    EXPECT_EQ(rail_a.errors.load(), 0u);
+    EXPECT_EQ(rail_b.completions.load(), 2u);
+    EXPECT_EQ(rail_b.bytes.load(), 700u);  // 300 + 400
+    EXPECT_EQ(rail_b.errors.load(), 0u);
+#endif
+
+    // Duplicate/stale CQE for an already retired WR is ignored cleanly.
+    h.verbs.queued_wcs.push_back(cqe);
+    EXPECT_EQ(WorkerPoolTestPeer::performPollCq(*h.worker_pool, 0), 1);
+    EXPECT_EQ(dc->testOnlyDciWrDepth(0, 0), 0);
+    EXPECT_EQ(h.context->cqOutstandingCount(0)->load(), 0);
+#ifdef WITH_METRICS
+    EXPECT_EQ(rail_a.completions.load(), 2u);
+    EXPECT_EQ(rail_b.completions.load(), 2u);
+#endif
+
+    // Now test mid-FIFO error on an unsignaled WR followed by WR_FLUSH_ERR on
+    // a multi-slice tail (covering prefix_status == IBV_WC_WR_FLUSH_ERR).
+    target_a = h.seedPeer(peer_a, 1, 201, 0x111ULL, rail_a_ptr);
+    ASSERT_NE(target_a, nullptr);
+    Transport::TransferTask task_a2{};
+    Transport::TransferTask task_b2{};
+    task_a2.slice_count = 2;
+    task_b2.slice_count = 3;
+    Transport::Slice err_slices[5]{};
+    for (int i = 0; i < 5; ++i) {
+        err_slices[i].opcode = Transport::TransferRequest::WRITE;
+        err_slices[i].length = 64;
+        err_slices[i].peer_nic_path = (i < 2) ? peer_a : peer_b;
+        err_slices[i].target_id = (i < 2) ? 1 : 2;
+        err_slices[i].task = (i < 2) ? &task_a2 : &task_b2;
+        err_slices[i].rdma.retry_cnt = 1;
+        err_slices[i].rdma.max_retry_cnt = 1;  // fail directly without re-queue
+    }
+    list_a = {&err_slices[0], &err_slices[1]};
+    list_b = {&err_slices[2], &err_slices[3], &err_slices[4]};
+    ASSERT_EQ(dc->submitPostSend(0, peer_a, list_a, failed), 0);
+    ASSERT_EQ(dc->submitPostSend(0, peer_b, list_b, failed), 0);
+    ASSERT_EQ(dc->testOnlyDciFifoSize(0, 0), 5u);
+    ASSERT_EQ(WorkerPoolTestPeer::postedSlicesCount(*h.worker_pool), 5u);
+
+    // Unsignaled err_slices[2] (peer B) fails with REM_ACCESS_ERR.
+    ibv_wc err_cqe{};
+    err_cqe.wr_id = reinterpret_cast<uint64_t>(&err_slices[2]);
+    err_cqe.status = IBV_WC_REM_ACCESS_ERR;
+    h.verbs.queued_wcs.push_back(err_cqe);
+    EXPECT_EQ(WorkerPoolTestPeer::performPollCq(*h.worker_pool, 0), 1);
+
+    // Prefix (peer A) succeeded; err_slices[2] failed; err_slices[3..4] remain
+    // in the FIFO awaiting their flush CQE.
+    EXPECT_EQ(err_slices[0].status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(err_slices[1].status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(err_slices[2].status, Transport::Slice::FAILED);
+    EXPECT_EQ(dc->testOnlyDciFifoSize(0, 0), 2u);
+    EXPECT_EQ(dc->testOnlyDciWrDepth(0, 0), 2);
+    EXPECT_EQ(h.context->cqOutstandingCount(0)->load(), 2);
+    EXPECT_EQ(WorkerPoolTestPeer::postedSlicesCount(*h.worker_pool), 2u);
+    EXPECT_TRUE(dc->hasPendingRecovery(0));
+    // Peer A stays cached; peer B was invalidated by onDciWcError.
+    EXPECT_NE(dc->testOnlyPeerCache(0)->findActive(peer_a, 1), nullptr);
+    EXPECT_EQ(dc->testOnlyPeerCache(0)->findActive(peer_b, 2), nullptr);
+#ifdef WITH_METRICS
+    EXPECT_EQ(rail_a.errors.load(), 0u);
+    EXPECT_EQ(rail_b.errors.load(), 1u);
+#endif
+
+    // A single WR_FLUSH_ERR on err_slices[4] retires both err_slices[3] and
+    // err_slices[4] as flushed/failed (not SUCCESS), draining depth to 0.
+    ibv_wc flush_cqe{};
+    flush_cqe.wr_id = reinterpret_cast<uint64_t>(&err_slices[4]);
+    flush_cqe.status = IBV_WC_WR_FLUSH_ERR;
+    h.verbs.queued_wcs.push_back(flush_cqe);
+    EXPECT_EQ(WorkerPoolTestPeer::performPollCq(*h.worker_pool, 0), 1);
+
+    EXPECT_EQ(err_slices[3].status, Transport::Slice::FAILED);
+    EXPECT_EQ(err_slices[4].status, Transport::Slice::FAILED);
+    EXPECT_EQ(dc->testOnlyDciFifoSize(0, 0), 0u);
+    EXPECT_EQ(dc->testOnlyDciWrDepth(0, 0), 0);
+    EXPECT_EQ(h.context->cqOutstandingCount(0)->load(), 0);
+    EXPECT_EQ(WorkerPoolTestPeer::postedSlicesCount(*h.worker_pool), 0u);
+    EXPECT_EQ(dc->testOnlyPeerCache(0)->retiredCount(), 0u);
+#ifdef WITH_METRICS
+    EXPECT_EQ(rail_b.errors.load(), 1u);  // WR_FLUSH_ERR is not counted
+#endif
+}
+#endif  // USE_MLX5DV
+
 TEST(RdmaDcHardwareTest, LoopbackWriteAndRead) {
     auto devices = discoverUsableDcDevices();
     if (devices.empty()) {
@@ -1692,6 +2248,101 @@ TEST(RdmaDcHardwareTest, MismatchedDcKeyFailsAndRecovers) {
 
     engine.unregisterLocalMemory(buf.data());
     engine.freeEngine();
+}
+
+TEST(RdmaDcHardwareTest, SelectiveSignalingLoopbackAndMultiSlice) {
+    auto devices = discoverUsableDcDevices();
+    if (devices.empty()) {
+        GTEST_SKIP() << "No active mlx5 RDMA device supporting DC found";
+    }
+
+    for (const char *selection : {"peer_hash", "round_robin"}) {
+        SCOPED_TRACE(selection);
+        GlobalConfigGuard guard;
+        EnvVarScope use_dc("MC_USE_RDMA_DC");
+        EnvVarScope num_dci("MC_RDMA_DC_NUM_DCI");
+        EnvVarScope dci_sel("MC_RDMA_DC_DCI_SELECTION");
+        EnvVarScope sig_interval("MC_RDMA_SIGNAL_INTERVAL");
+        use_dc.set("1");
+        num_dci.set("4");
+        dci_sel.set(selection);
+        // Period 4 exercises both mid-chain periodic signaling and chain-tail
+        // signaling even when 32 slices stripe across 4 DCIs (8 WRs per DCI).
+        sig_interval.set("4");
+        loadGlobalConfig(globalConfig());
+
+        // 2 MiB per half => 32 slices at default 64 KiB slice_size, exercising
+        // multiple unsignaled WRs per signaled CQE.
+        const size_t kHalfSize = 2 * 1024 * 1024;
+        MappedBuffer buf(kHalfSize * 2);
+        ASSERT_NE(buf.data(), nullptr);
+
+        auto engine = std::make_unique<TransferEngine>(false);
+        ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1"), 0);
+        std::string matrix = makeNicMatrixJson(devices[0]);
+        void *args[2] = {const_cast<char *>(matrix.c_str()), nullptr};
+        Transport *xport = engine->installTransport("rdma", args);
+        ASSERT_NE(xport, nullptr);
+        auto *rdma = dynamic_cast<RdmaTransport *>(xport);
+        ASSERT_NE(rdma, nullptr);
+        ASSERT_EQ(engine->registerLocalMemory(buf.data(), buf.size(), "cpu:0"),
+                  0);
+
+        auto *src = static_cast<uint8_t *>(buf.data());
+        auto *dst = src + kHalfSize;
+        for (size_t i = 0; i < kHalfSize; ++i) {
+            src[i] = static_cast<uint8_t>((i * 29 + 11) & 0xff);
+            dst[i] = 0;
+        }
+
+        auto wbatch = engine->allocateBatchID(1);
+        TransferRequest wreq{};
+        wreq.opcode = TransferRequest::WRITE;
+        wreq.length = kHalfSize;
+        wreq.source = src;
+        wreq.target_id = LOCAL_SEGMENT_ID;
+        wreq.target_offset = reinterpret_cast<uint64_t>(dst);
+        ASSERT_TRUE(engine->submitTransfer(wbatch, {wreq}).ok());
+        waitTransferDone(*engine, wbatch);
+        EXPECT_EQ(std::memcmp(src, dst, kHalfSize), 0);
+
+        // Multi-request small-message batch (32 x 4 KiB READs).
+        constexpr size_t kCount = 32;
+        constexpr size_t kChunk = 4096;
+        for (size_t i = 0; i < kCount * kChunk; ++i) {
+            src[i] = 0;
+            dst[i] = static_cast<uint8_t>((i * 19 + 5) & 0xff);
+        }
+        auto rbatch = engine->allocateBatchID(kCount);
+        std::vector<TransferRequest> rreqs(kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            rreqs[i].opcode = TransferRequest::READ;
+            rreqs[i].length = kChunk;
+            rreqs[i].source = src + i * kChunk;
+            rreqs[i].target_id = LOCAL_SEGMENT_ID;
+            rreqs[i].target_offset =
+                reinterpret_cast<uint64_t>(dst + i * kChunk);
+        }
+        ASSERT_TRUE(engine->submitTransfer(rbatch, rreqs).ok());
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (size_t i = 0; i < kCount; ++i) {
+            TransferStatus st{};
+            while (std::chrono::steady_clock::now() < deadline) {
+                ASSERT_TRUE(engine->getTransferStatus(rbatch, i, st).ok());
+                if (st.s == TransferStatusEnum::COMPLETED) break;
+                ASSERT_NE(st.s, TransferStatusEnum::FAILED);
+                std::this_thread::yield();
+            }
+            ASSERT_EQ(st.s, TransferStatusEnum::COMPLETED);
+        }
+        const Status free_status = engine->freeBatchID(rbatch);
+        ASSERT_TRUE(free_status.ok() || free_status.IsBatchCleanupDeferred())
+            << free_status.ToString();
+        EXPECT_EQ(std::memcmp(src, dst, kCount * kChunk), 0);
+
+        EXPECT_EQ(engine->unregisterLocalMemory(buf.data()), 0);
+    }
 }
 
 int main(int argc, char **argv) {

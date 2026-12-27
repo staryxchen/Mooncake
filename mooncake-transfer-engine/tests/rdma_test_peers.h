@@ -26,6 +26,7 @@
 
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_dc_context.h"
 #include "transport/rdma_transport/rdma_transport.h"
 
 namespace mooncake {
@@ -149,6 +150,29 @@ class RdmaContextTestPeer {
         RWSpinlock::ReadGuard guard(context.memory_regions_lock_);
         return context.findMemoryRegionContaining(reinterpret_cast<uintptr_t>(
                    addr)) != context.memory_region_map_.end();
+    }
+
+    static void bindFakeCompletionQueue(RdmaContext &context, ibv_cq *cq) {
+        context.cq_list_.emplace_back();
+        context.cq_list_.back().native = cq;
+        cq->cq_context = &context.cq_list_.back().outstanding;
+        context.transfer_worker_count_ = 1;
+        context.endpoint_lifecycle_locks_.clear();
+        context.endpoint_lifecycle_locks_.push_back(
+            std::make_unique<std::mutex>());
+        context.gid_ = {};
+        context.gid_index_ = 0;
+        context.lid_ = 0;
+        context.active_.store(true, std::memory_order_release);
+    }
+
+    static void clearCompletionQueues(RdmaContext &context) {
+        context.cq_list_.clear();
+    }
+
+    static void bindDcContext(RdmaContext &context,
+                              std::unique_ptr<RdmaDcContext> dc_context) {
+        context.dc_context_ = std::move(dc_context);
     }
 };
 

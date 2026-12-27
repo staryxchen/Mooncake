@@ -168,7 +168,9 @@ class DcPeerCache {
                                Transport::SegmentID target_id = 0);
 
     void onPost(DcPeerTarget *target);
+    void onPostBatch(DcPeerTarget *target, uint64_t count);
     void onComplete(DcPeerTarget *target);
+    void onCompleteBatch(DcPeerTarget *target, uint64_t count);
 
     void invalidatePeer(const std::string &peer_nic_path);
     void invalidateAll(uint64_t new_generation);
@@ -519,7 +521,11 @@ class RdmaDcContext {
                        std::vector<Transport::Slice *> &failed_slice_list,
                        size_t max_count = SIZE_MAX);
 
+    size_t collectPostedCompletions(int worker_id, Transport::Slice *completed,
+                                    std::vector<Transport::Slice *> &out);
     void onSliceCompleted(int worker_id, Transport::Slice *slice);
+    void onSlicesCompleted(int worker_id,
+                           const std::vector<Transport::Slice *> &slices);
     void onDciWcError(int worker_id, int dci_index,
                       const std::string &peer_nic_path);
     void processDciRecovery(int worker_id);
@@ -538,6 +544,17 @@ class RdmaDcContext {
 #ifdef WITH_METRICS
     RailCounters *railCountersForSlice(const Transport::Slice *slice) const;
 #endif
+
+    // Test-only hooks for exercising selective signaling and FIFO completion
+    // paths with fake ibv_qp_ex / mlx5dv_qp_ex handles without RDMA hardware.
+    void testOnlySetupFakeWorkers(
+        int num_workers, int max_wr_depth,
+        const std::vector<std::pair<void *, void *>> &worker0_dcis,
+        DcPeerCache::AhCreator ah_creator,
+        DcPeerCache::AhDestroyer ah_destroyer);
+    int testOnlyDciWrDepth(int worker_id, size_t dci_index) const;
+    size_t testOnlyDciFifoSize(int worker_id, size_t dci_index) const;
+    DcPeerCache *testOnlyPeerCache(int worker_id) const;
 
    private:
     struct Impl;

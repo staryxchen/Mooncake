@@ -1670,8 +1670,7 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     }
 
     int wr_retired = 0;
-    const bool use_fifo =
-        !context_.dcEnabled() && globalConfig().rdma_signal_interval > 1;
+    const bool use_fifo = globalConfig().rdma_signal_interval > 1;
     const bool track_posted = globalConfig().track_rdma_posted_slices;
 
     std::atomic<int> *last_qp_depth = nullptr;
@@ -1788,11 +1787,6 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
-#ifdef WITH_METRICS
-        auto *rail = completed->rdma.endpoint
-                         ? completed->rdma.endpoint->railCounters()
-                         : nullptr;
-#endif
         drained.clear();
         if (completed->rdma.endpoint) {
             const size_t n = completed->rdma.endpoint->collectPostedCompletions(
@@ -1800,6 +1794,10 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             // Stale CQE for a WR already retired by an earlier CQE. Do not
             // complete the slice again and do not charge cq_outstanding:
             // that WR was subtracted when it left the FIFO.
+            if (n == 0) continue;
+        } else if (context_.dcEnabled()) {
+            const size_t n = context_.dcContext()->collectPostedCompletions(
+                thread_id, completed, drained);
             if (n == 0) continue;
         } else {
             drained.push_back(completed);
@@ -1813,23 +1811,54 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         }
         wr_retired += static_cast<int>(drained.size());
 #ifdef WITH_METRICS
-        if (rail) {
-            if (rail != last_rail) {
-                flush_rail_metrics();
-                last_rail = rail;
+        if (context_.dcEnabled()) {
+            // A single DCI FIFO may carry slices for multiple peers, so resolve
+            // each slice's rail counter before onSlicesCompleted clears
+            // dc_target and potentially destroys a retired DcPeerTarget.
+            for (size_t j = 0; j < drained.size(); ++j) {
+                const auto *slice = drained[j];
+                auto *rail = context_.dcContext()->railCountersForSlice(slice);
+                if (!rail) continue;
+                if (rail != last_rail) {
+                    flush_rail_metrics();
+                    last_rail = rail;
+                }
+                rail_bytes += slice->length;
+                const auto post_ts = slice->ts;
+                if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
+                    rail_latency_ns += (poll_ts - post_ts);
+                }
+                if (j + 1 == drained.size() && wc[i].status != IBV_WC_SUCCESS &&
+                    wc[i].status != IBV_WC_WR_FLUSH_ERR) {
+                    ++rail_errors;
+                }
+                ++rail_completions;
             }
-            for (const auto *slice : drained) rail_bytes += slice->length;
-            const auto post_ts = completed->ts;
-            if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
-                rail_latency_ns += (poll_ts - post_ts) * drained.size();
+        } else {
+            auto *rail = completed->rdma.endpoint
+                             ? completed->rdma.endpoint->railCounters()
+                             : nullptr;
+            if (rail) {
+                if (rail != last_rail) {
+                    flush_rail_metrics();
+                    last_rail = rail;
+                }
+                for (const auto *slice : drained) rail_bytes += slice->length;
+                const auto post_ts = completed->ts;
+                if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
+                    rail_latency_ns += (poll_ts - post_ts) * drained.size();
+                }
+                if (wc[i].status != IBV_WC_SUCCESS &&
+                    wc[i].status != IBV_WC_WR_FLUSH_ERR) {
+                    ++rail_errors;
+                }
+                rail_completions += drained.size();
             }
-            if (wc[i].status != IBV_WC_SUCCESS &&
-                wc[i].status != IBV_WC_WR_FLUSH_ERR) {
-                ++rail_errors;
-            }
-            rail_completions += drained.size();
         }
 #endif
+        if (context_.dcEnabled()) {
+            context_.dcContext()->onSlicesCompleted(thread_id, drained);
+        }
         if (track_posted) {
             std::lock_guard<std::mutex> lock(posted_slices_mutex_);
             for (auto *slice : drained) posted_slices_.erase(slice);
@@ -1855,6 +1884,10 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     if (!wc_list.empty())
         processCompletions(thread_id, wc_list.data(), wc_list.size(),
                            defer_local_redispatch);
+    if (context_.dcEnabled() &&
+        context_.dcContext()->hasPendingRecovery(thread_id)) {
+        context_.dcContext()->processDciRecovery(thread_id);
+    }
     return nr_poll;
 }
 

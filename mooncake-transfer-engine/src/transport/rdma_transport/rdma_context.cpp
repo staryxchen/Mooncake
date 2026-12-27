@@ -411,11 +411,6 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
                       "-DUSE_MLX5DV=ON";
         return ERR_NOT_IMPLEMENTED;
 #else
-        if (config.rdma_signal_interval > 1) {
-            LOG(WARNING) << "RDMA DC mode forces every WR signaled on "
-                         << device_name_ << "; ignoring rdma_signal_interval="
-                         << config.rdma_signal_interval;
-        }
         dc_context_ = std::make_unique<RdmaDcContext>(*this);
         const int dc_ret = dc_context_->construct(transfer_worker_count_,
                                                   config.rdma_dc_num_dci);

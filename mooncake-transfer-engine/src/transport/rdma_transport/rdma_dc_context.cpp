@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <deque>
 #include <random>
 #include <sstream>
 #include <utility>
@@ -32,6 +33,7 @@
 #endif
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_posted_fifo.h"
 #include "transport/rdma_transport/rdma_transport.h"
 
 namespace mooncake {
@@ -351,19 +353,32 @@ DcPeerTarget *DcPeerCache::getOrResolve(const std::string &peer_nic_path,
     return raw;
 }
 
-void DcPeerCache::onPost(DcPeerTarget *target) {
-    if (!target) return;
-    ++target->inflight;
+void DcPeerCache::onPost(DcPeerTarget *target) { onPostBatch(target, 1); }
+
+void DcPeerCache::onPostBatch(DcPeerTarget *target, uint64_t count) {
+    if (!target || count == 0) return;
+    target->inflight += count;
 }
 
 void DcPeerCache::onComplete(DcPeerTarget *target) {
-    if (!target) return;
+    onCompleteBatch(target, 1);
+}
+
+void DcPeerCache::onCompleteBatch(DcPeerTarget *target, uint64_t count) {
+    if (!target || count == 0) return;
     if (target->inflight == 0) {
         LOG(WARNING) << "DcPeerCache::onComplete called with zero inflight "
                      << "for peer " << target->peer_nic_path;
         return;
     }
-    --target->inflight;
+    if (target->inflight < count) {
+        LOG(WARNING) << "DcPeerCache::onCompleteBatch called with count="
+                     << count << " > inflight=" << target->inflight
+                     << " for peer " << target->peer_nic_path;
+        target->inflight = 0;
+    } else {
+        target->inflight -= count;
+    }
     if (target->retired && target->inflight == 0) {
         const size_t idx = target->retired_index;
         if (idx < retired_.size() && retired_[idx].get() == target) {
@@ -645,6 +660,7 @@ struct RdmaDcContext::Impl {
         int destroy() {
             qpx = nullptr;
             mqpx = nullptr;
+            posted_fifo.clear();
             return qp.reset();
         }
 
@@ -653,6 +669,9 @@ struct RdmaDcContext::Impl {
         mlx5dv_qp_ex *mqpx{nullptr};
         uint32_t qp_num{0};
         std::atomic<int> wr_depth{0};
+        // Posting-order FIFO owned exclusively by the worker thread so a
+        // signaled CQE can retire preceding unsignaled WRs on this DCI.
+        std::deque<Transport::Slice *> posted_fifo;
     };
 
     struct WorkerDcState {
@@ -1310,6 +1329,10 @@ int RdmaDcContext::submitPostSend(
             plan[plan_count - 1].start + plan[plan_count - 1].count;
     }
 
+    const int signal_interval = globalConfig().rdma_signal_interval;
+    const bool use_fifo = signal_interval > 1;
+    const int period = rdmaSignalPeriod(signal_interval, impl_->max_wr_depth);
+
     const int64_t post_ts = getCurrentTimeInNano();
     size_t consumed_end = 0;
     for (size_t p = 0; p < plan_count; ++p) {
@@ -1332,16 +1355,19 @@ int RdmaDcContext::submitPostSend(
                                  std::memory_order_acq_rel);
         cq_outstanding->fetch_add(static_cast<int>(part.count),
                                   std::memory_order_acq_rel);
-        for (size_t i = 0; i < part.count; ++i) {
-            worker->peer_cache->onPost(target);
-        }
+        worker->peer_cache->onPostBatch(target, part.count);
         context_.trackPostedSlices(slice_list, part.start, part.count);
 
+        const int wr_count = static_cast<int>(part.count);
         ibv_wr_start(slot->qpx);
         for (size_t i = part.start; i < end; ++i) {
             auto *slice = slice_list[i];
+            const bool signaled =
+                !use_fifo ||
+                shouldSignalRdmaWr(static_cast<int>(i - part.start), wr_count,
+                                   period);
             slot->qpx->wr_id = reinterpret_cast<uint64_t>(slice);
-            slot->qpx->wr_flags = IBV_SEND_SIGNALED;
+            slot->qpx->wr_flags = signaled ? IBV_SEND_SIGNALED : 0;
             if (slice->opcode == Transport::TransferRequest::READ) {
                 ibv_wr_rdma_read(slot->qpx, slice->rdma.dest_rkey,
                                  slice->rdma.dest_addr);
@@ -1366,9 +1392,9 @@ int RdmaDcContext::submitPostSend(
                                      std::memory_order_acq_rel);
             cq_outstanding->fetch_sub(static_cast<int>(part.count),
                                       std::memory_order_acq_rel);
+            worker->peer_cache->onCompleteBatch(target, part.count);
             for (size_t i = part.start; i < end; ++i) {
                 auto *slice = slice_list[i];
-                worker->peer_cache->onComplete(target);
                 slice->rdma.dc_target = nullptr;
                 slice->rdma.qp_depth = nullptr;
                 failed_slice_list.push_back(slice);
@@ -1378,12 +1404,41 @@ int RdmaDcContext::submitPostSend(
                              slice_list.begin() + static_cast<ptrdiff_t>(end));
             return ERR_ENDPOINT;
         }
+        if (use_fifo) {
+            slot->posted_fifo.insert(
+                slot->posted_fifo.end(),
+                slice_list.begin() + static_cast<ptrdiff_t>(part.start),
+                slice_list.begin() + static_cast<ptrdiff_t>(end));
+        }
         consumed_end = end;
     }
 
     slice_list.erase(slice_list.begin(),
                      slice_list.begin() + static_cast<ptrdiff_t>(consumed_end));
     return 0;
+}
+
+size_t RdmaDcContext::collectPostedCompletions(
+    int worker_id, Transport::Slice *completed,
+    std::vector<Transport::Slice *> &out) {
+    if (!completed || !impl_ || worker_id < 0 ||
+        static_cast<size_t>(worker_id) >= impl_->workers.size()) {
+        return 0;
+    }
+    auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
+    const int dci_index = completed->rdma.qp_index;
+    if (!worker || dci_index < 0 ||
+        static_cast<size_t>(dci_index) >= worker->dcis.size()) {
+        return 0;
+    }
+    auto &slot = worker->dcis[static_cast<size_t>(dci_index)];
+    if (!slot) return 0;
+    const size_t n = collectPostedFifo(slot->posted_fifo, completed, out);
+    if (n > 0) {
+        slot->wr_depth.fetch_sub(static_cast<int>(n),
+                                 std::memory_order_acq_rel);
+    }
+    return n;
 }
 
 void RdmaDcContext::onSliceCompleted(int worker_id, Transport::Slice *slice) {
@@ -1398,6 +1453,39 @@ void RdmaDcContext::onSliceCompleted(int worker_id, Transport::Slice *slice) {
     if (worker && worker->peer_cache) {
         worker->peer_cache->onComplete(target);
     }
+}
+
+void RdmaDcContext::onSlicesCompleted(
+    int worker_id, const std::vector<Transport::Slice *> &slices) {
+    if (slices.empty()) return;
+    DcPeerCache *cache = nullptr;
+    if (impl_ && worker_id >= 0 &&
+        static_cast<size_t>(worker_id) < impl_->workers.size()) {
+        auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
+        if (worker) cache = worker->peer_cache.get();
+    }
+
+    DcPeerTarget *last_target = nullptr;
+    uint64_t batch = 0;
+    auto flush = [&]() {
+        if (cache && last_target && batch > 0) {
+            cache->onCompleteBatch(last_target, batch);
+        }
+        last_target = nullptr;
+        batch = 0;
+    };
+    for (auto *slice : slices) {
+        if (!slice) continue;
+        auto *target = static_cast<DcPeerTarget *>(slice->rdma.dc_target);
+        slice->rdma.dc_target = nullptr;
+        if (!target || !cache) continue;
+        if (target != last_target) {
+            flush();
+            last_target = target;
+        }
+        ++batch;
+    }
+    flush();
 }
 
 void RdmaDcContext::onDciWcError(int worker_id, int dci_index,
@@ -1585,6 +1673,71 @@ RailCounters *RdmaDcContext::railCountersForSlice(
 }
 #endif
 
+void RdmaDcContext::testOnlySetupFakeWorkers(
+    int num_workers, int max_wr_depth,
+    const std::vector<std::pair<void *, void *>> &worker0_dcis,
+    DcPeerCache::AhCreator ah_creator, DcPeerCache::AhDestroyer ah_destroyer) {
+    deconstruct();
+    if (!impl_ || num_workers <= 0 || worker0_dcis.empty()) return;
+    impl_->max_wr_depth = max_wr_depth;
+    impl_->recovery_table.reset(num_workers, worker0_dcis.size());
+    impl_->workers.resize(static_cast<size_t>(num_workers));
+    for (int w = 0; w < num_workers; ++w) {
+        auto worker = std::make_unique<Impl::WorkerDcState>();
+        worker->peer_cache = std::make_unique<DcPeerCache>(
+            ah_creator, ah_destroyer, kDefaultMaxPeerCacheEntries);
+        if (w == 0) {
+            worker->dcis.reserve(worker0_dcis.size());
+            for (size_t d = 0; d < worker0_dcis.size(); ++d) {
+                auto slot = std::make_unique<Impl::DciSlot>();
+                slot->qpx = static_cast<ibv_qp_ex *>(worker0_dcis[d].first);
+                slot->mqpx =
+                    static_cast<mlx5dv_qp_ex *>(worker0_dcis[d].second);
+                slot->qp_num = static_cast<uint32_t>(100 + d);
+                worker->dcis.push_back(std::move(slot));
+            }
+        }
+        impl_->workers[static_cast<size_t>(w)] = std::move(worker);
+    }
+    initialized_.store(true, std::memory_order_release);
+}
+
+int RdmaDcContext::testOnlyDciWrDepth(int worker_id, size_t dci_index) const {
+    if (!impl_ || worker_id < 0 ||
+        static_cast<size_t>(worker_id) >= impl_->workers.size()) {
+        return -1;
+    }
+    const auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
+    if (!worker || dci_index >= worker->dcis.size() ||
+        !worker->dcis[dci_index]) {
+        return -1;
+    }
+    return worker->dcis[dci_index]->wr_depth.load(std::memory_order_acquire);
+}
+
+size_t RdmaDcContext::testOnlyDciFifoSize(int worker_id,
+                                          size_t dci_index) const {
+    if (!impl_ || worker_id < 0 ||
+        static_cast<size_t>(worker_id) >= impl_->workers.size()) {
+        return 0;
+    }
+    const auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
+    if (!worker || dci_index >= worker->dcis.size() ||
+        !worker->dcis[dci_index]) {
+        return 0;
+    }
+    return worker->dcis[dci_index]->posted_fifo.size();
+}
+
+DcPeerCache *RdmaDcContext::testOnlyPeerCache(int worker_id) const {
+    if (!impl_ || worker_id < 0 ||
+        static_cast<size_t>(worker_id) >= impl_->workers.size()) {
+        return nullptr;
+    }
+    const auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
+    return worker ? worker->peer_cache.get() : nullptr;
+}
+
 #else  // !USE_MLX5DV
 
 struct RdmaDcContext::Impl {};
@@ -1630,7 +1783,16 @@ int RdmaDcContext::submitPostSend(
     return ERR_NOT_IMPLEMENTED;
 }
 
+size_t RdmaDcContext::collectPostedCompletions(
+    int, Transport::Slice *, std::vector<Transport::Slice *> &) {
+    return 0;
+}
+
 void RdmaDcContext::onSliceCompleted(int, Transport::Slice *) {}
+
+void RdmaDcContext::onSlicesCompleted(int,
+                                      const std::vector<Transport::Slice *> &) {
+}
 
 void RdmaDcContext::onDciWcError(int, int, const std::string &) {}
 
@@ -1656,6 +1818,16 @@ RailCounters *RdmaDcContext::railCountersForSlice(
     return nullptr;
 }
 #endif
+
+void RdmaDcContext::testOnlySetupFakeWorkers(
+    int, int, const std::vector<std::pair<void *, void *>> &,
+    DcPeerCache::AhCreator, DcPeerCache::AhDestroyer) {}
+
+int RdmaDcContext::testOnlyDciWrDepth(int, size_t) const { return -1; }
+
+size_t RdmaDcContext::testOnlyDciFifoSize(int, size_t) const { return 0; }
+
+DcPeerCache *RdmaDcContext::testOnlyPeerCache(int) const { return nullptr; }
 
 #endif  // USE_MLX5DV
 
