@@ -32,6 +32,8 @@ class EndpointStoreTestAccess;
 
 class EndpointStore {
    public:
+    virtual ~EndpointStore() = default;
+
     virtual std::shared_ptr<RdmaEndPoint> get(const std::string &key) = 0;
 
     virtual std::shared_ptr<RdmaEndPoint> getOrInsert(

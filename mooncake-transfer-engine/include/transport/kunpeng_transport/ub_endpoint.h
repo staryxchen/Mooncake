@@ -33,6 +33,8 @@ class UbEndPoint {
 
     UbEndPoint() : inactive_time_(0), active_(true), status_(INITIALIZING) {}
 
+    virtual ~UbEndPoint() = default;
+
     virtual int construct(GlobalConfig& config) = 0;
 
     virtual int deconstruct() = 0;

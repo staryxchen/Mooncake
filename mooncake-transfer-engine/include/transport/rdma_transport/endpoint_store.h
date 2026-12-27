@@ -36,6 +36,7 @@ different eviction policy may need different data structure
 */
 class EndpointStore {
    public:
+    virtual ~EndpointStore() = default;
     virtual std::shared_ptr<RdmaEndPoint> getEndpoint(
         const std::string &peer_nic_path) = 0;
     virtual std::shared_ptr<RdmaEndPoint> getEndpointByPtr(

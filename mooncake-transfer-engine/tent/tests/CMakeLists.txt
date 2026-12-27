@@ -452,6 +452,11 @@ target_link_libraries(tent_endpoint_store_test PRIVATE gtest gtest_main
                                                        tent_link_group)
 target_include_directories(tent_endpoint_store_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(tent_endpoint_store_test
+                         PRIVATE -Werror=non-virtual-dtor
+                                 -Werror=delete-non-virtual-dtor)
+endif()
 add_test(NAME tent_endpoint_store_test COMMAND tent_endpoint_store_test)
 
 add_executable(tent_device_selector_test device_selector_test.cpp)

@@ -211,4 +211,26 @@ TEST_F(EndpointStoreTest,
     EXPECT_EQ(sentinel, store.getEndpointByPtr(sentinel.get()));
 }
 
+TEST_F(EndpointStoreTest, PolymorphicDestructionReleasesWaitingEndpoints) {
+    auto verifyStoreDestruction = [&](std::unique_ptr<EndpointStore> store) {
+        constexpr size_t kEndpointCount = 4;
+        std::vector<std::weak_ptr<RdmaEndPoint>> weak_endpoints;
+        weak_endpoints.reserve(kEndpointCount);
+        for (size_t i = 0; i < kEndpointCount; ++i) {
+            auto endpoint = makeQuiescentEndpoint(*ctx_);
+            weak_endpoints.push_back(endpoint);
+            store->testOnlyInsertWaiting(std::move(endpoint));
+        }
+        ASSERT_EQ(store->waitingListSize(), kEndpointCount);
+
+        store.reset();
+        for (const auto& weak : weak_endpoints) {
+            EXPECT_TRUE(weak.expired());
+        }
+    };
+
+    verifyStoreDestruction(std::make_unique<FIFOEndpointStore>(4));
+    verifyStoreDestruction(std::make_unique<SIEVEEndpointStore>(4));
+}
+
 }  // namespace
