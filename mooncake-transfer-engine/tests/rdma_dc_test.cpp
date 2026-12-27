@@ -1208,6 +1208,439 @@ TEST(RdmaDcUnitTest, OwnedDciQpReleasesOnPartialInitFailure) {
     g_destroyed_dci_qps = nullptr;
 }
 
+namespace {
+struct WorkerTdTestState {
+    std::vector<std::string> events;
+    ibv_td *next_td{reinterpret_cast<ibv_td *>(0x1001)};
+    ibv_pd *next_parent_pd{reinterpret_cast<ibv_pd *>(0x2001)};
+    int alloc_td_errno{0};
+    int alloc_parent_errno{0};
+    int dealloc_pd_ret{0};
+    int dealloc_td_ret{0};
+    ibv_pd *seen_base_pd{nullptr};
+    ibv_td *seen_td{nullptr};
+    uint32_t seen_comp_mask{UINT32_MAX};
+};
+
+WorkerTdTestState *g_worker_td_state = nullptr;
+
+ibv_td *fakeAllocTd(ibv_context *, ibv_td_init_attr *) {
+    if (!g_worker_td_state) return nullptr;
+    g_worker_td_state->events.push_back("alloc_td");
+    if (g_worker_td_state->alloc_td_errno != 0) {
+        errno = g_worker_td_state->alloc_td_errno;
+        return nullptr;
+    }
+    return g_worker_td_state->next_td;
+}
+
+int fakeDeallocTd(ibv_td *) {
+    if (!g_worker_td_state) return 0;
+    g_worker_td_state->events.push_back("dealloc_td");
+    return g_worker_td_state->dealloc_td_ret;
+}
+
+ibv_pd *fakeAllocParentDomain(ibv_context *,
+                              ibv_parent_domain_init_attr *attr) {
+    if (!g_worker_td_state) return nullptr;
+    g_worker_td_state->events.push_back("alloc_parent_pd");
+    if (attr) {
+        g_worker_td_state->seen_base_pd = attr->pd;
+        g_worker_td_state->seen_td = attr->td;
+        g_worker_td_state->seen_comp_mask = attr->comp_mask;
+    }
+    if (g_worker_td_state->alloc_parent_errno != 0) {
+        errno = g_worker_td_state->alloc_parent_errno;
+        return nullptr;
+    }
+    return g_worker_td_state->next_parent_pd;
+}
+
+int fakeDeallocPd(ibv_pd *) {
+    if (!g_worker_td_state) return 0;
+    g_worker_td_state->events.push_back("dealloc_parent_pd");
+    return g_worker_td_state->dealloc_pd_ret;
+}
+
+struct SingleThreadedCqTestState {
+    std::vector<ibv_cq_init_attr_ex> ex_calls;
+    int legacy_calls{0};
+    int fail_with_pd_errno{0};
+    int fail_without_pd_errno{0};
+    ibv_cq_ex *ex_handle{reinterpret_cast<ibv_cq_ex *>(0x3001)};
+    ibv_cq *legacy_handle{reinterpret_cast<ibv_cq *>(0x4001)};
+};
+
+SingleThreadedCqTestState *g_cq_test_state = nullptr;
+
+ibv_cq_ex *fakeCreateCqEx(ibv_context *, ibv_cq_init_attr_ex *attr) {
+    if (!g_cq_test_state || !attr) return nullptr;
+    g_cq_test_state->ex_calls.push_back(*attr);
+    const bool has_pd = (attr->comp_mask & IBV_CQ_INIT_ATTR_MASK_PD) != 0;
+    if (has_pd && g_cq_test_state->fail_with_pd_errno != 0) {
+        errno = g_cq_test_state->fail_with_pd_errno;
+        return nullptr;
+    }
+    if (!has_pd && g_cq_test_state->fail_without_pd_errno != 0) {
+        errno = g_cq_test_state->fail_without_pd_errno;
+        return nullptr;
+    }
+    return g_cq_test_state->ex_handle;
+}
+
+ibv_cq *fakeCreateCqLegacy(ibv_context *, int, void *, ibv_comp_channel *,
+                           int) {
+    if (!g_cq_test_state) return nullptr;
+    ++g_cq_test_state->legacy_calls;
+    return g_cq_test_state->legacy_handle;
+}
+}  // namespace
+
+TEST(RdmaDcUnitTest, OwnedWorkerThreadDomainLifecycleAndTeardownOrder) {
+    WorkerTdTestState state;
+    g_worker_td_state = &state;
+    auto *fake_ctx = reinterpret_cast<ibv_context *>(0x100);
+    auto *base_pd = reinterpret_cast<ibv_pd *>(0x200);
+    const OwnedWorkerThreadDomain::Ops ops{
+        &fakeAllocTd, &fakeDeallocTd, &fakeAllocParentDomain, &fakeDeallocPd};
+
+    {
+        OwnedWorkerThreadDomain domain;
+        EXPECT_FALSE(domain.valid());
+        EXPECT_EQ(domain.effectivePd(base_pd), base_pd);
+
+        ASSERT_EQ(domain.init(fake_ctx, base_pd, ops), 0);
+        EXPECT_TRUE(domain.valid());
+        EXPECT_EQ(domain.td(), state.next_td);
+        EXPECT_EQ(domain.parentPd(), state.next_parent_pd);
+        EXPECT_EQ(domain.effectivePd(base_pd), state.next_parent_pd);
+        EXPECT_EQ(state.seen_base_pd, base_pd);
+        EXPECT_EQ(state.seen_td, state.next_td);
+        EXPECT_EQ(state.seen_comp_mask, 0u);
+
+        // Move preserves single ownership without triggering premature
+        // teardown.
+        OwnedWorkerThreadDomain moved(std::move(domain));
+        EXPECT_FALSE(domain.valid());
+        EXPECT_EQ(domain.effectivePd(base_pd), base_pd);
+        EXPECT_TRUE(moved.valid());
+        EXPECT_EQ(state.events.size(), 2u);
+    }
+
+    // Parent PD must always be deallocated before its ibv_td.
+    ASSERT_EQ(state.events.size(), 4u);
+    EXPECT_EQ(state.events[0], "alloc_td");
+    EXPECT_EQ(state.events[1], "alloc_parent_pd");
+    EXPECT_EQ(state.events[2], "dealloc_parent_pd");
+    EXPECT_EQ(state.events[3], "dealloc_td");
+
+    // Even if parent PD deallocation fails, ibv_td is still released.
+    state.events.clear();
+    state.dealloc_pd_ret = EBUSY;
+    {
+        OwnedWorkerThreadDomain domain;
+        ASSERT_EQ(domain.init(fake_ctx, base_pd, ops), 0);
+        EXPECT_EQ(domain.reset(), ERR_CONTEXT);
+        EXPECT_FALSE(domain.valid());
+    }
+    ASSERT_EQ(state.events.size(), 4u);
+    EXPECT_EQ(state.events[2], "dealloc_parent_pd");
+    EXPECT_EQ(state.events[3], "dealloc_td");
+
+    g_worker_td_state = nullptr;
+}
+
+TEST(RdmaDcUnitTest, OwnedWorkerThreadDomainPartialFailureFallback) {
+    WorkerTdTestState state;
+    g_worker_td_state = &state;
+    auto *fake_ctx = reinterpret_cast<ibv_context *>(0x100);
+    auto *base_pd = reinterpret_cast<ibv_pd *>(0x200);
+    const OwnedWorkerThreadDomain::Ops ops{
+        &fakeAllocTd, &fakeDeallocTd, &fakeAllocParentDomain, &fakeDeallocPd};
+
+    // Case 1: ibv_alloc_td unsupported -> stays empty and falls back to base
+    // PD.
+    state.alloc_td_errno = EOPNOTSUPP;
+    OwnedWorkerThreadDomain domain;
+    EXPECT_EQ(domain.init(fake_ctx, base_pd, ops), EOPNOTSUPP);
+    EXPECT_FALSE(domain.valid());
+    EXPECT_EQ(domain.effectivePd(base_pd), base_pd);
+    ASSERT_EQ(state.events.size(), 1u);
+    EXPECT_EQ(state.events[0], "alloc_td");
+
+    // Case 2: ibv_alloc_td succeeds but ibv_alloc_parent_domain fails ->
+    // allocated ibv_td is rolled back immediately and fallback returns base PD.
+    state.events.clear();
+    state.alloc_td_errno = 0;
+    state.alloc_parent_errno = EOPNOTSUPP;
+    EXPECT_EQ(domain.init(fake_ctx, base_pd, ops), EOPNOTSUPP);
+    EXPECT_FALSE(domain.valid());
+    EXPECT_EQ(domain.effectivePd(base_pd), base_pd);
+    ASSERT_EQ(state.events.size(), 3u);
+    EXPECT_EQ(state.events[0], "alloc_td");
+    EXPECT_EQ(state.events[1], "alloc_parent_pd");
+    EXPECT_EQ(state.events[2], "dealloc_td");
+
+    g_worker_td_state = nullptr;
+}
+
+TEST(RdmaDcUnitTest, CreateSingleThreadedRdmaCqTieredFallbackAndHardError) {
+    SingleThreadedCqTestState state;
+    g_cq_test_state = &state;
+    auto *fake_ctx = reinterpret_cast<ibv_context *>(0x100);
+    auto *parent_pd = reinterpret_cast<ibv_pd *>(0x200);
+    int cq_ctx_dummy = 0;
+    const SingleThreadedCqOps ops{&fakeCreateCqEx, &fakeCreateCqLegacy};
+
+    // Tier 1: parent_domain + SINGLE_THREADED succeeds directly.
+    {
+        auto res = createSingleThreadedRdmaCq(fake_ctx, 512, &cq_ctx_dummy,
+                                              nullptr, 0, parent_pd, ops);
+        EXPECT_EQ(res.cq, ibv_cq_ex_to_cq(state.ex_handle));
+        EXPECT_TRUE(res.single_threaded);
+        EXPECT_TRUE(res.bound_parent_domain);
+        ASSERT_EQ(state.ex_calls.size(), 1u);
+        EXPECT_EQ(state.ex_calls[0].cqe, 512u);
+        EXPECT_EQ(state.ex_calls[0].cq_context, &cq_ctx_dummy);
+        EXPECT_EQ(state.ex_calls[0].comp_mask,
+                  static_cast<uint32_t>(IBV_CQ_INIT_ATTR_MASK_FLAGS |
+                                        IBV_CQ_INIT_ATTR_MASK_PD));
+        EXPECT_EQ(state.ex_calls[0].flags,
+                  static_cast<uint32_t>(IBV_CREATE_CQ_ATTR_SINGLE_THREADED));
+        EXPECT_EQ(state.ex_calls[0].parent_domain, parent_pd);
+        EXPECT_EQ(state.legacy_calls, 0);
+    }
+
+    // Tier 2: PD-bound CQ unsupported -> retries SINGLE_THREADED without PD.
+    {
+        state.ex_calls.clear();
+        state.legacy_calls = 0;
+        state.fail_with_pd_errno = EOPNOTSUPP;
+        state.fail_without_pd_errno = 0;
+        auto res = createSingleThreadedRdmaCq(fake_ctx, 256, &cq_ctx_dummy,
+                                              nullptr, 1, parent_pd, ops);
+        EXPECT_EQ(res.cq, ibv_cq_ex_to_cq(state.ex_handle));
+        EXPECT_TRUE(res.single_threaded);
+        EXPECT_FALSE(res.bound_parent_domain);
+        ASSERT_EQ(state.ex_calls.size(), 2u);
+        EXPECT_EQ(state.ex_calls[1].comp_mask,
+                  static_cast<uint32_t>(IBV_CQ_INIT_ATTR_MASK_FLAGS));
+        EXPECT_EQ(state.ex_calls[1].parent_domain, nullptr);
+        EXPECT_EQ(state.legacy_calls, 0);
+    }
+
+    // Tier 3: ibv_create_cq_ex unsupported -> falls back to ibv_create_cq.
+    {
+        state.ex_calls.clear();
+        state.legacy_calls = 0;
+        state.fail_with_pd_errno = ENOSYS;
+        state.fail_without_pd_errno = ENOSYS;
+        auto res = createSingleThreadedRdmaCq(fake_ctx, 128, &cq_ctx_dummy,
+                                              nullptr, 0, parent_pd, ops);
+        EXPECT_EQ(res.cq, state.legacy_handle);
+        EXPECT_FALSE(res.single_threaded);
+        EXPECT_FALSE(res.bound_parent_domain);
+        EXPECT_EQ(state.ex_calls.size(), 2u);
+        EXPECT_EQ(state.legacy_calls, 1);
+    }
+
+    // Hard failure (ENOMEM) must not mask the error by falling back.
+    {
+        state.ex_calls.clear();
+        state.legacy_calls = 0;
+        state.fail_with_pd_errno = ENOMEM;
+        state.fail_without_pd_errno = 0;
+        errno = 0;
+        auto res = createSingleThreadedRdmaCq(fake_ctx, 128, &cq_ctx_dummy,
+                                              nullptr, 0, parent_pd, ops);
+        EXPECT_EQ(res.cq, nullptr);
+        EXPECT_EQ(res.cq_ex, nullptr);
+        EXPECT_EQ(errno, ENOMEM);
+        EXPECT_EQ(state.ex_calls.size(), 1u);
+        EXPECT_EQ(state.legacy_calls, 0);
+    }
+
+    g_cq_test_state = nullptr;
+}
+
+namespace {
+struct FakeCqEx : ibv_cq_ex {
+    struct Entry {
+        uint64_t wr_id{0};
+        ibv_wc_status status{IBV_WC_SUCCESS};
+        uint32_t vendor_err{0};
+    };
+
+    std::vector<Entry> entries;
+    size_t cursor{0};
+    int start_error{0};
+    int next_error_at{-1};
+    int start_calls{0};
+    int next_calls{0};
+    int end_calls{0};
+    int read_vendor_err_calls{0};
+
+    static int startPoll(ibv_cq_ex *base, ibv_poll_cq_attr *) {
+        auto *self = static_cast<FakeCqEx *>(base);
+        ++self->start_calls;
+        if (self->start_error != 0) return self->start_error;
+        if (self->cursor >= self->entries.size()) return ENOENT;
+        self->wr_id = self->entries[self->cursor].wr_id;
+        self->status = self->entries[self->cursor].status;
+        return 0;
+    }
+
+    static int nextPoll(ibv_cq_ex *base) {
+        auto *self = static_cast<FakeCqEx *>(base);
+        ++self->next_calls;
+        if (self->next_error_at >= 0 &&
+            self->next_calls - 1 == self->next_error_at) {
+            return EIO;
+        }
+        ++self->cursor;
+        if (self->cursor >= self->entries.size()) return ENOENT;
+        self->wr_id = self->entries[self->cursor].wr_id;
+        self->status = self->entries[self->cursor].status;
+        return 0;
+    }
+
+    static void endPoll(ibv_cq_ex *base) {
+        auto *self = static_cast<FakeCqEx *>(base);
+        ++self->end_calls;
+        if (self->cursor < self->entries.size()) {
+            ++self->cursor;
+        }
+    }
+
+    static uint32_t readVendorErr(ibv_cq_ex *base) {
+        auto *self = static_cast<FakeCqEx *>(base);
+        ++self->read_vendor_err_calls;
+        return self->entries[self->cursor].vendor_err;
+    }
+
+    FakeCqEx() {
+        std::memset(static_cast<ibv_cq_ex *>(this), 0, sizeof(ibv_cq_ex));
+        start_poll = &startPoll;
+        next_poll = &nextPoll;
+        end_poll = &endPoll;
+        read_vendor_err = &readVendorErr;
+    }
+};
+}  // namespace
+
+TEST(RdmaDcUnitTest, PollSingleThreadedCqExHandlesEmptyBatchErrorsAndLimits) {
+    // 1. Empty CQ returns 0 without calling end_poll.
+    {
+        FakeCqEx cq;
+        ibv_wc wc[4];
+        EXPECT_EQ(pollSingleThreadedCqEx(&cq, 4, wc), 0);
+        EXPECT_EQ(cq.start_calls, 1);
+        EXPECT_EQ(cq.end_calls, 0);
+    }
+
+    // 2. Mixed success + error batch reads vendor_err only on error and
+    // respects
+    //    num_entries limit.
+    {
+        FakeCqEx cq;
+        cq.entries = {
+            {101, IBV_WC_SUCCESS, 0xdead},
+            {102, IBV_WC_RETRY_EXC_ERR, 0x81},
+            {103, IBV_WC_SUCCESS, 0xbeef},
+        };
+        ibv_wc wc[2];
+        ASSERT_EQ(pollSingleThreadedCqEx(&cq, 2, wc), 2);
+        EXPECT_EQ(wc[0].wr_id, 101u);
+        EXPECT_EQ(wc[0].status, IBV_WC_SUCCESS);
+        EXPECT_EQ(wc[0].vendor_err, 0u);
+        EXPECT_EQ(wc[1].wr_id, 102u);
+        EXPECT_EQ(wc[1].status, IBV_WC_RETRY_EXC_ERR);
+        EXPECT_EQ(wc[1].vendor_err, 0x81u);
+        EXPECT_EQ(cq.read_vendor_err_calls, 1);
+        EXPECT_EQ(cq.end_calls, 1);
+
+        // Next poll drains the remaining 3rd entry.
+        ASSERT_EQ(pollSingleThreadedCqEx(&cq, 2, wc), 1);
+        EXPECT_EQ(wc[0].wr_id, 103u);
+        EXPECT_EQ(wc[0].status, IBV_WC_SUCCESS);
+        EXPECT_EQ(cq.end_calls, 2);
+    }
+
+    // 3. start_poll error does not call end_poll.
+    {
+        FakeCqEx cq;
+        cq.start_error = EIO;
+        ibv_wc wc[2];
+        EXPECT_EQ(pollSingleThreadedCqEx(&cq, 2, wc), ERR_CONTEXT);
+        EXPECT_EQ(cq.end_calls, 0);
+    }
+
+    // 4. next_poll error after consuming an entry commits via end_poll and
+    //    returns the partial count so already-consumed completions are not
+    //    lost.
+    {
+        FakeCqEx cq;
+        cq.entries = {{201, IBV_WC_SUCCESS, 0}, {202, IBV_WC_SUCCESS, 0}};
+        cq.next_error_at = 0;
+        ibv_wc wc[2];
+        ASSERT_EQ(pollSingleThreadedCqEx(&cq, 2, wc), 1);
+        EXPECT_EQ(wc[0].wr_id, 201u);
+        EXPECT_EQ(wc[0].status, IBV_WC_SUCCESS);
+        EXPECT_EQ(cq.end_calls, 1);
+    }
+}
+
+TEST(RdmaDcUnitTest, RdmaContextPollDispatchesToSingleThreadedExtendedCq) {
+    auto plugin = std::make_shared<InMemoryMetadataPlugin>();
+    auto metadata = std::make_shared<TestableTransferMetadata>(plugin);
+    RdmaTransport transport;
+    RdmaTransportTestPeer::bindMetadata(transport, metadata, "dc_poll_test");
+    RdmaContext ctx(transport, "mlx5_fake");
+
+    FakeCqEx cq;
+    cq.entries = {
+        {301, IBV_WC_SUCCESS, 0},
+        {302, IBV_WC_REM_ACCESS_ERR, 0x55},
+    };
+    RdmaContextTestPeer::seedExtendedCq(ctx, &cq);
+
+    ibv_wc wc[4];
+    ASSERT_EQ(ctx.poll(4, wc, 0), 2);
+    EXPECT_EQ(wc[0].wr_id, 301u);
+    EXPECT_EQ(wc[0].status, IBV_WC_SUCCESS);
+    EXPECT_EQ(wc[0].vendor_err, 0u);
+    EXPECT_EQ(wc[1].wr_id, 302u);
+    EXPECT_EQ(wc[1].status, IBV_WC_REM_ACCESS_ERR);
+    EXPECT_EQ(wc[1].vendor_err, 0x55u);
+    EXPECT_EQ(cq.start_calls, 1);
+    EXPECT_EQ(cq.end_calls, 1);
+}
+
+TEST(RdmaDcUnitTest, DcModeRejectsCtrlChannelHandshakeOnRdmaTransport) {
+    auto plugin = std::make_shared<InMemoryMetadataPlugin>();
+    auto metadata = std::make_shared<TestableTransferMetadata>(plugin);
+    auto topology = std::make_shared<Topology>();
+    ASSERT_EQ(topology->parse(makeNicMatrixJson("mlx5_0")), 0);
+
+    RdmaTransport transport;
+    RdmaTransportTestPeer::bindMetadata(transport, metadata, "dc_hs_local");
+    RdmaTransportTestPeer::bindTopology(transport, topology);
+
+    auto ctx = std::make_shared<RdmaContext>(transport, "mlx5_0");
+    RdmaContextTestPeer::markDcEnabledForTest(*ctx);
+    RdmaTransportTestPeer::addContext(transport, ctx);
+
+    TransferMetadata::HandShakeDesc peer_desc;
+    peer_desc.local_nic_path = "peer:12001@mlx5_0";
+    peer_desc.peer_nic_path = "dc_hs_local@mlx5_0";
+    peer_desc.ctrl_channel = true;
+
+    TransferMetadata::HandShakeDesc local_desc;
+    EXPECT_EQ(transport.onSetupRdmaConnections(peer_desc, local_desc),
+              ERR_NOT_IMPLEMENTED);
+    EXPECT_FALSE(local_desc.reply_msg.empty());
+}
+
 TEST(RdmaDcUnitTest, ResolveCachedDcPeerInfoIsCacheOnly) {
     GlobalConfigGuard guard;
     globalConfig().metacache = false;
@@ -1408,6 +1841,10 @@ TEST(RdmaDcHardwareTest, LoopbackWriteAndRead) {
     ASSERT_TRUE(ctx->dcEnabled());
     ASSERT_NE(ctx->dctNum(), 0u);
     EXPECT_NE(ctx->dcKey(), 0u);
+    EXPECT_EQ(ctx->locklessCqCount(),
+              static_cast<size_t>(globalConfig().workers_per_ctx));
+    EXPECT_EQ(ctx->workerThreadDomainCount(),
+              static_cast<size_t>(globalConfig().workers_per_ctx));
 
     auto local_desc =
         engine->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);

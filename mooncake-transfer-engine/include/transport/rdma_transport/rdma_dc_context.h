@@ -413,6 +413,107 @@ class OwnedDciQp {
     Destroyer destroyer_{&ibv_destroy_qp};
 };
 
+// Non-copyable RAII owner of a per-worker ibv_td and ibv_alloc_parent_domain()
+// pair. Guarantees teardown always deallocates the parent domain before its
+// thread domain, and provides clean fallback to base_pd when thread domains
+// are unavailable on the device/provider.
+class OwnedWorkerThreadDomain {
+   public:
+    using TdAllocator = ibv_td *(*)(ibv_context *, ibv_td_init_attr *);
+    using TdDeallocator = int (*)(ibv_td *);
+    using ParentPdAllocator = ibv_pd *(*)(ibv_context *,
+                                          ibv_parent_domain_init_attr *);
+    using PdDeallocator = int (*)(ibv_pd *);
+
+    struct Ops {
+        TdAllocator alloc_td{&defaultAllocTd};
+        TdDeallocator dealloc_td{&defaultDeallocTd};
+        ParentPdAllocator alloc_parent_domain{&defaultAllocParentDomain};
+        PdDeallocator dealloc_pd{&ibv_dealloc_pd};
+    };
+
+    OwnedWorkerThreadDomain() = default;
+    ~OwnedWorkerThreadDomain();
+
+    OwnedWorkerThreadDomain(const OwnedWorkerThreadDomain &) = delete;
+    OwnedWorkerThreadDomain &operator=(const OwnedWorkerThreadDomain &) =
+        delete;
+
+    OwnedWorkerThreadDomain(OwnedWorkerThreadDomain &&other) noexcept;
+    OwnedWorkerThreadDomain &operator=(
+        OwnedWorkerThreadDomain &&other) noexcept;
+
+    // Allocates an ibv_td and parent domain wrapping base_pd. Returns 0 on
+    // success; on failure leaves the object empty, cleans up any partially
+    // allocated ibv_td, and returns the non-zero errno.
+    int init(ibv_context *ctx, ibv_pd *base_pd);
+    int init(ibv_context *ctx, ibv_pd *base_pd, const Ops &ops);
+
+    // Deallocates parent_pd_ first, then td_. Returns 0 on success or
+    // ERR_CONTEXT if either deallocation failed.
+    int reset();
+
+    bool valid() const { return td_ != nullptr && parent_pd_ != nullptr; }
+    ibv_td *td() const { return td_; }
+    ibv_pd *parentPd() const { return parent_pd_; }
+
+    ibv_pd *effectivePd(ibv_pd *base_pd) const {
+        return parent_pd_ ? parent_pd_ : base_pd;
+    }
+
+   private:
+    static ibv_td *defaultAllocTd(ibv_context *ctx, ibv_td_init_attr *attr);
+    static int defaultDeallocTd(ibv_td *td);
+    static ibv_pd *defaultAllocParentDomain(ibv_context *ctx,
+                                            ibv_parent_domain_init_attr *attr);
+
+    ibv_td *td_{nullptr};
+    ibv_pd *parent_pd_{nullptr};
+    Ops ops_{};
+};
+
+struct SingleThreadedCqOps {
+    using ExCreator = ibv_cq_ex *(*)(ibv_context *, ibv_cq_init_attr_ex *);
+    using LegacyCreator = ibv_cq *(*)(ibv_context *, int, void *,
+                                      ibv_comp_channel *, int);
+
+    ExCreator create_cq_ex{&defaultCreateCqEx};
+    LegacyCreator create_cq{&ibv_create_cq};
+
+    static ibv_cq_ex *defaultCreateCqEx(ibv_context *ctx,
+                                        ibv_cq_init_attr_ex *attr);
+};
+
+struct SingleThreadedCqResult {
+    ibv_cq *cq{nullptr};
+    ibv_cq_ex *cq_ex{nullptr};
+    bool single_threaded{false};
+    bool bound_parent_domain{false};
+};
+
+// Creates a single-threaded CQ for a DC worker thread, attempting:
+//   1. ibv_create_cq_ex with IBV_CREATE_CQ_ATTR_SINGLE_THREADED + parent_pd
+//      (when parent_pd != nullptr)
+//   2. ibv_create_cq_ex with IBV_CREATE_CQ_ATTR_SINGLE_THREADED only
+//   3. legacy ibv_create_cq fallback
+// Only falls back across tiers on capability/argument errors (EOPNOTSUPP,
+// ENOSYS, EINVAL, EPROTONOSUPPORT, or unset errno); genuine allocation
+// failures (e.g. ENOMEM) are returned immediately with errno preserved.
+SingleThreadedCqResult createSingleThreadedRdmaCq(
+    ibv_context *ctx, int cqe, void *cq_context, ibv_comp_channel *channel,
+    int comp_vector, ibv_pd *parent_pd,
+    const SingleThreadedCqOps &ops = SingleThreadedCqOps{});
+
+// Polls an extended single-threaded CQ using ibv_start_poll/ibv_next_poll/
+// ibv_end_poll, which is the path libmlx5 uses to elide cq->lock when
+// IBV_CREATE_CQ_ATTR_SINGLE_THREADED is enabled. Populates wr_id, status, and
+// (for non-success completions) vendor_err. Returns the number of completions
+// polled (>= 0), or ERR_CONTEXT if ibv_start_poll itself fails. If
+// ibv_next_poll fails after at least one CQE has already been consumed, calls
+// ibv_end_poll and returns the partial count so already-consumed completions
+// are never lost.
+int pollSingleThreadedCqEx(ibv_cq_ex *cq_ex, int num_entries, ibv_wc *wc);
+
 inline constexpr uint32_t kDefaultDctMaxRecoveryAttempts = 10;
 inline constexpr uint64_t kDefaultDctInitialBackoffNs = 200'000'000ULL;
 inline constexpr uint64_t kDefaultDctMaxBackoffNs = 5'000'000'000ULL;
@@ -540,6 +641,7 @@ class RdmaDcContext {
 #endif
 
    private:
+    friend class RdmaContextTestPeer;
     struct Impl;
 
     RdmaContext &context_;

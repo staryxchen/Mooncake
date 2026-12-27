@@ -70,6 +70,7 @@ inline int resolveRdAtomicDepth(int requested, int device_max) {
 
 class RdmaEndPoint;
 class RdmaDcContext;
+class OwnedWorkerThreadDomain;
 class RdmaTransport;
 class RdmaContextTestPeer;
 class WorkerPool;
@@ -103,17 +104,20 @@ enum class GidRefreshResult {
 };
 
 struct RdmaCq {
-    RdmaCq() : native(nullptr), outstanding(0) {}
+    RdmaCq() : native(nullptr), native_ex(nullptr), outstanding(0) {}
     RdmaCq(const RdmaCq &) = delete;
     RdmaCq &operator=(const RdmaCq &) = delete;
     RdmaCq(RdmaCq &&other) noexcept
         : native(other.native),
+          native_ex(other.native_ex),
           outstanding(other.outstanding.load(std::memory_order_relaxed)) {
         other.native = nullptr;
+        other.native_ex = nullptr;
     }
     RdmaCq &operator=(RdmaCq &&) = delete;
 
     ibv_cq *native;
+    ibv_cq_ex *native_ex;
     std::atomic<int> outstanding;
 };
 
@@ -338,6 +342,12 @@ class RdmaContext {
 
     ibv_pd *pd() const { return pd_; }
 
+    // Returns the worker-local parent PD (bound to a dedicated ibv_td) when
+    // allocated in DC mode, falling back to the shared base pd_.
+    ibv_pd *workerPd(int worker_id) const;
+    size_t workerThreadDomainCount() const;
+    size_t locklessCqCount() const { return lockless_cq_count_; }
+
     uint8_t portNum() const { return port_; }
 
     uint8_t numLagPorts() const { return num_lag_ports_; }
@@ -473,6 +483,8 @@ class RdmaContext {
     std::vector<std::unique_ptr<std::mutex>> endpoint_lifecycle_locks_;
 
     std::shared_ptr<WorkerPool> worker_pool_;
+    std::vector<std::unique_ptr<OwnedWorkerThreadDomain>> worker_domains_;
+    size_t lockless_cq_count_ = 0;
     std::unique_ptr<RdmaDcContext> dc_context_;
 
     std::atomic<bool> active_;

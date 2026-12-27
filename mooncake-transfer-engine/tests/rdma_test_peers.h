@@ -26,6 +26,7 @@
 
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_dc_context.h"
 #include "transport/rdma_transport/rdma_transport.h"
 
 namespace mooncake {
@@ -170,6 +171,23 @@ class RdmaContextTestPeer {
         RWSpinlock::ReadGuard guard(context.memory_regions_lock_);
         return context.findMemoryRegionContaining(reinterpret_cast<uintptr_t>(
                    addr)) != context.memory_region_map_.end();
+    }
+
+    // Seeds a single extended CQ entry (leaving native == nullptr so teardown
+    // does not call ibv_destroy_cq on a synthetic test handle).
+    static void seedExtendedCq(RdmaContext &context, ibv_cq_ex *cq_ex) {
+        context.cq_list_.clear();
+        context.cq_list_.resize(1);
+        context.cq_list_[0].native = nullptr;
+        context.cq_list_[0].native_ex = cq_ex;
+    }
+
+    // Marks an unconstructed RdmaContext as DC-enabled for hardware-free
+    // control-path regression tests (e.g., handshake rejection).
+    static void markDcEnabledForTest(RdmaContext &context) {
+        context.dc_context_ = std::make_unique<RdmaDcContext>(context);
+        context.dc_context_->initialized_.store(true,
+                                                std::memory_order_release);
     }
 };
 

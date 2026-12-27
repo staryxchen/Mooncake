@@ -2564,7 +2564,7 @@ int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc &peer_desc,
         return ERR_INVALID_ARGUMENT;
     }
 
-    if (context->dcEnabled() && !peer_desc.ctrl_channel) {
+    if (context->dcEnabled()) {
         local_desc.reply_msg =
             "Local RDMA context " + local_nic_name +
             " is running in RDMA DC mode and rejects RC connection handshake";

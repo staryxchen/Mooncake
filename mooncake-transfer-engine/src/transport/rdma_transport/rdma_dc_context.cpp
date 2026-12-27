@@ -548,6 +548,234 @@ int OwnedDciQp::reset(ibv_qp *new_qp) {
     return ret;
 }
 
+ibv_td *OwnedWorkerThreadDomain::defaultAllocTd(ibv_context *ctx,
+                                                ibv_td_init_attr *attr) {
+    return ibv_alloc_td(ctx, attr);
+}
+
+int OwnedWorkerThreadDomain::defaultDeallocTd(ibv_td *td) {
+    return ibv_dealloc_td(td);
+}
+
+ibv_pd *OwnedWorkerThreadDomain::defaultAllocParentDomain(
+    ibv_context *ctx, ibv_parent_domain_init_attr *attr) {
+    return ibv_alloc_parent_domain(ctx, attr);
+}
+
+OwnedWorkerThreadDomain::~OwnedWorkerThreadDomain() { (void)reset(); }
+
+OwnedWorkerThreadDomain::OwnedWorkerThreadDomain(
+    OwnedWorkerThreadDomain &&other) noexcept
+    : td_(other.td_), parent_pd_(other.parent_pd_), ops_(other.ops_) {
+    other.td_ = nullptr;
+    other.parent_pd_ = nullptr;
+}
+
+OwnedWorkerThreadDomain &OwnedWorkerThreadDomain::operator=(
+    OwnedWorkerThreadDomain &&other) noexcept {
+    if (this != &other) {
+        (void)reset();
+        td_ = other.td_;
+        parent_pd_ = other.parent_pd_;
+        ops_ = other.ops_;
+        other.td_ = nullptr;
+        other.parent_pd_ = nullptr;
+    }
+    return *this;
+}
+
+int OwnedWorkerThreadDomain::init(ibv_context *ctx, ibv_pd *base_pd) {
+    return init(ctx, base_pd, Ops{});
+}
+
+int OwnedWorkerThreadDomain::init(ibv_context *ctx, ibv_pd *base_pd,
+                                  const Ops &ops) {
+    (void)reset();
+    if (!ctx || !base_pd || !ops.alloc_td || !ops.dealloc_td ||
+        !ops.alloc_parent_domain || !ops.dealloc_pd) {
+        return EINVAL;
+    }
+
+    ibv_td_init_attr td_attr = {};
+    errno = 0;
+    ibv_td *td = ops.alloc_td(ctx, &td_attr);
+    if (!td) {
+        return errno ? errno : EOPNOTSUPP;
+    }
+
+    ibv_parent_domain_init_attr pd_attr = {};
+    pd_attr.pd = base_pd;
+    pd_attr.td = td;
+    pd_attr.comp_mask = 0;
+    errno = 0;
+    ibv_pd *parent_pd = ops.alloc_parent_domain(ctx, &pd_attr);
+    if (!parent_pd) {
+        const int err = errno ? errno : EOPNOTSUPP;
+        const int dealloc_ret = ops.dealloc_td(td);
+        if (dealloc_ret != 0) {
+            LOG(ERROR) << "RDMA DC: Failed to deallocate worker ibv_td after "
+                          "parent domain failure: "
+                       << strerror(dealloc_ret);
+        }
+        return err;
+    }
+
+    td_ = td;
+    parent_pd_ = parent_pd;
+    ops_ = ops;
+    return 0;
+}
+
+int OwnedWorkerThreadDomain::reset() {
+    int ret = 0;
+    ibv_pd *parent_pd = parent_pd_;
+    ibv_td *td = td_;
+    parent_pd_ = nullptr;
+    td_ = nullptr;
+
+    if (parent_pd) {
+        const PdDeallocator fn =
+            ops_.dealloc_pd ? ops_.dealloc_pd : &ibv_dealloc_pd;
+        const int pd_ret = fn(parent_pd);
+        if (pd_ret != 0) {
+            LOG(ERROR) << "RDMA DC: Failed to deallocate worker parent domain: "
+                       << strerror(pd_ret);
+            ret = ERR_CONTEXT;
+        }
+    }
+    if (td) {
+        const TdDeallocator fn =
+            ops_.dealloc_td ? ops_.dealloc_td : &defaultDeallocTd;
+        const int td_ret = fn(td);
+        if (td_ret != 0) {
+            LOG(ERROR) << "RDMA DC: Failed to deallocate worker ibv_td: "
+                       << strerror(td_ret);
+            ret = ERR_CONTEXT;
+        }
+    }
+    return ret;
+}
+
+ibv_cq_ex *SingleThreadedCqOps::defaultCreateCqEx(ibv_context *ctx,
+                                                  ibv_cq_init_attr_ex *attr) {
+    return ibv_create_cq_ex(ctx, attr);
+}
+
+namespace {
+
+bool isOptionalVerbsFallbackErrno(int err) {
+    return err == 0 || err == EOPNOTSUPP || err == ENOSYS || err == EINVAL ||
+           err == EPROTONOSUPPORT;
+}
+
+}  // namespace
+
+SingleThreadedCqResult createSingleThreadedRdmaCq(
+    ibv_context *ctx, int cqe, void *cq_context, ibv_comp_channel *channel,
+    int comp_vector, ibv_pd *parent_pd, const SingleThreadedCqOps &ops) {
+    SingleThreadedCqResult result;
+    if (!ctx || cqe <= 0 || comp_vector < 0 || !ops.create_cq) {
+        errno = EINVAL;
+        return result;
+    }
+
+    ibv_cq_init_attr_ex attr = {};
+    attr.cqe = static_cast<uint32_t>(cqe);
+    attr.cq_context = cq_context;
+    attr.channel = channel;
+    attr.comp_vector = static_cast<uint32_t>(comp_vector);
+    attr.wc_flags = 0;
+
+    if (ops.create_cq_ex && parent_pd) {
+        attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_FLAGS | IBV_CQ_INIT_ATTR_MASK_PD;
+        attr.flags = IBV_CREATE_CQ_ATTR_SINGLE_THREADED;
+        attr.parent_domain = parent_pd;
+        errno = 0;
+        if (ibv_cq_ex *cq_ex = ops.create_cq_ex(ctx, &attr)) {
+            result.cq = ibv_cq_ex_to_cq(cq_ex);
+            result.cq_ex = cq_ex;
+            result.single_threaded = true;
+            result.bound_parent_domain = true;
+            return result;
+        }
+        const int err = errno;
+        if (!isOptionalVerbsFallbackErrno(err)) {
+            errno = err;
+            return result;
+        }
+        LOG_FIRST_N(WARNING, 4)
+            << "RDMA DC: ibv_create_cq_ex with parent_domain failed ("
+            << strerror(err) << "); retrying single-threaded CQ without PD";
+    }
+
+    if (ops.create_cq_ex) {
+        attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_FLAGS;
+        attr.flags = IBV_CREATE_CQ_ATTR_SINGLE_THREADED;
+        attr.parent_domain = nullptr;
+        errno = 0;
+        if (ibv_cq_ex *cq_ex = ops.create_cq_ex(ctx, &attr)) {
+            result.cq = ibv_cq_ex_to_cq(cq_ex);
+            result.cq_ex = cq_ex;
+            result.single_threaded = true;
+            result.bound_parent_domain = false;
+            return result;
+        }
+        const int err = errno;
+        if (!isOptionalVerbsFallbackErrno(err)) {
+            errno = err;
+            return result;
+        }
+        LOG_FIRST_N(WARNING, 4)
+            << "RDMA DC: ibv_create_cq_ex(SINGLE_THREADED) failed ("
+            << strerror(err) << "); falling back to ibv_create_cq";
+    }
+
+    result.cq = ops.create_cq(ctx, cqe, cq_context, channel, comp_vector);
+    return result;
+}
+
+int pollSingleThreadedCqEx(ibv_cq_ex *cq_ex, int num_entries, ibv_wc *wc) {
+    if (!cq_ex || num_entries <= 0 || !wc) return 0;
+
+    ibv_poll_cq_attr poll_attr = {};
+    int ret = ibv_start_poll(cq_ex, &poll_attr);
+    if (ret == ENOENT) {
+        return 0;
+    }
+    if (ret != 0) {
+        return ERR_CONTEXT;
+    }
+
+    int nr_poll = 0;
+    while (nr_poll < num_entries) {
+        ibv_wc &out = wc[nr_poll];
+        out = {};
+        out.wr_id = cq_ex->wr_id;
+        out.status = cq_ex->status;
+        if (out.status != IBV_WC_SUCCESS && cq_ex->read_vendor_err) {
+            out.vendor_err = ibv_wc_read_vendor_err(cq_ex);
+        }
+        ++nr_poll;
+        if (nr_poll >= num_entries) {
+            break;
+        }
+        ret = ibv_next_poll(cq_ex);
+        if (ret == ENOENT) {
+            break;
+        }
+        if (ret != 0) {
+            LOG_EVERY_N(ERROR, 100)
+                << "RDMA DC: ibv_next_poll failed after consuming " << nr_poll
+                << " CQE(s): " << strerror(ret)
+                << "; returning partial batch so consumed completions retire";
+            break;
+        }
+    }
+
+    ibv_end_poll(cq_ex);
+    return nr_poll;
+}
+
 bool resolveCachedDcPeerInfo(TransferMetadata &meta,
                              Transport::SegmentID target_id,
                              const std::string &peer_nic_path,
@@ -894,6 +1122,7 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
             return ERR_CONTEXT;
         }
 
+        ibv_pd *worker_pd = context_.workerPd(w);
         worker->dcis.reserve(num_dci_per_worker);
         auto &worker_ref = *worker;
         impl_->workers[static_cast<size_t>(w)] = std::move(worker);
@@ -903,7 +1132,7 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
 
             ibv_qp_init_attr_ex qp_attr = {};
             qp_attr.qp_type = IBV_QPT_DRIVER;
-            qp_attr.pd = context_.pd();
+            qp_attr.pd = worker_pd;
             qp_attr.send_cq = cq;
             qp_attr.recv_cq = cq;
             qp_attr.cap.max_send_wr =
@@ -924,8 +1153,24 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
             dv_attr.create_flags = MLX5DV_QP_CREATE_DISABLE_SCATTER_TO_CQE;
             dv_attr.dc_init_attr.dc_type = MLX5DV_DCTYPE_DCI;
 
-            slot->qp.reset(
-                mlx5dv_create_qp(context_.context(), &qp_attr, &dv_attr));
+            errno = 0;
+            ibv_qp *raw_qp =
+                mlx5dv_create_qp(context_.context(), &qp_attr, &dv_attr);
+            const int first_err = errno;
+            if (!raw_qp && worker_pd != context_.pd() &&
+                isOptionalVerbsFallbackErrno(first_err)) {
+                LOG_FIRST_N(WARNING, 4)
+                    << "RDMA DC: mlx5dv_create_qp with worker parent domain "
+                       "failed (worker="
+                    << w << ", dci=" << d << ") on " << context_.deviceName()
+                    << ": " << strerror(first_err)
+                    << "; falling back to base PD";
+                qp_attr.pd = context_.pd();
+                errno = 0;
+                raw_qp =
+                    mlx5dv_create_qp(context_.context(), &qp_attr, &dv_attr);
+            }
+            slot->qp.reset(raw_qp);
             if (!slot->qp) {
                 const int err = errno;
                 LOG(ERROR) << "RDMA DC: failed to create DCI (worker=" << w

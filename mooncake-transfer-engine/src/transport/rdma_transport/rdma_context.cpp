@@ -375,30 +375,7 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
             return ERR_CONTEXT;
         }
 
-    cq_list_.resize(num_cq_list);
-    for (size_t i = 0; i < num_cq_list; ++i) {
-        auto cq =
-            ibv_create_cq(context_, max_cqe,
-                          (void *)&cq_list_[i].outstanding /* CQ context */,
-                          compChannel(), compVector());
-        if (!cq) {
-            PLOG(ERROR) << "Failed to create completion queue";
-            close(event_fd_);
-            event_fd_ = -1;
-            return ERR_CONTEXT;
-        }
-        cq_list_[i].native = cq;
-    }
-
-#ifdef USE_MLX5DV
-    {
-        mlx5dv_context dv_ctx = {};
-        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_NUM_LAG_PORTS;
-        if (mlx5dv_query_device(context_, &dv_ctx) == 0)
-            num_lag_ports_ = dv_ctx.num_lag_ports;
-    }
-#endif
-
+    bool use_dc = false;
     if (config.use_rdma_dc) {
         if (std::string(engine_.getName()) != "rdma") {
             LOG(ERROR) << "MC_USE_RDMA_DC is only supported on rdma transport, "
@@ -411,6 +388,80 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
                       "-DUSE_MLX5DV=ON";
         return ERR_NOT_IMPLEMENTED;
 #else
+        if (!mlx5dv_is_supported(context_->device)) {
+            LOG(ERROR) << "RDMA DC requires an mlx5 device, unsupported "
+                          "device: "
+                       << device_name_;
+            return ERR_NOT_IMPLEMENTED;
+        }
+        use_dc = true;
+#endif
+    }
+
+    worker_domains_.clear();
+    lockless_cq_count_ = 0;
+    if (use_dc) {
+        worker_domains_.reserve(static_cast<size_t>(transfer_worker_count_));
+        for (int w = 0; w < transfer_worker_count_; ++w) {
+            auto domain = std::make_unique<OwnedWorkerThreadDomain>();
+            const int td_ret = domain->init(context_, pd_);
+            if (td_ret != 0) {
+                LOG_FIRST_N(WARNING, 4)
+                    << "RDMA DC: failed to allocate per-worker ibv_td/parent "
+                       "domain (worker="
+                    << w << ") on " << device_name_ << ": " << strerror(td_ret)
+                    << "; falling back to shared base PD";
+            }
+            worker_domains_.push_back(std::move(domain));
+        }
+    }
+
+    cq_list_.resize(num_cq_list);
+    for (size_t i = 0; i < num_cq_list; ++i) {
+        ibv_cq *cq = nullptr;
+        ibv_cq_ex *cq_ex = nullptr;
+        if (use_dc && i < static_cast<size_t>(transfer_worker_count_)) {
+            ibv_pd *parent_pd = i < worker_domains_.size() && worker_domains_[i]
+                                    ? worker_domains_[i]->parentPd()
+                                    : nullptr;
+            const auto cq_res = createSingleThreadedRdmaCq(
+                context_, static_cast<int>(max_cqe),
+                (void *)&cq_list_[i].outstanding /* CQ context */,
+                compChannel(), compVector(), parent_pd);
+            cq = cq_res.cq;
+            if (cq && cq_res.single_threaded && cq_res.cq_ex &&
+                cq_res.cq_ex->start_poll && cq_res.cq_ex->next_poll &&
+                cq_res.cq_ex->end_poll) {
+                cq_ex = cq_res.cq_ex;
+                ++lockless_cq_count_;
+            }
+        } else {
+            cq =
+                ibv_create_cq(context_, max_cqe,
+                              (void *)&cq_list_[i].outstanding /* CQ context */,
+                              compChannel(), compVector());
+        }
+        if (!cq) {
+            PLOG(ERROR) << "Failed to create completion queue";
+            close(event_fd_);
+            event_fd_ = -1;
+            return ERR_CONTEXT;
+        }
+        cq_list_[i].native = cq;
+        cq_list_[i].native_ex = cq_ex;
+    }
+
+#ifdef USE_MLX5DV
+    {
+        mlx5dv_context dv_ctx = {};
+        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_NUM_LAG_PORTS;
+        if (mlx5dv_query_device(context_, &dv_ctx) == 0)
+            num_lag_ports_ = dv_ctx.num_lag_ports;
+    }
+#endif
+
+    if (use_dc) {
+#ifdef USE_MLX5DV
         if (config.rdma_signal_interval > 1) {
             LOG(WARNING) << "RDMA DC mode forces every WR signaled on "
                          << device_name_ << "; ignoring rdma_signal_interval="
@@ -466,7 +517,11 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
         LOG(INFO) << "RDMA DC enabled on " << device_name_
                   << ": dct_num=" << dctNum() << ", dc_key=0x" << std::hex
                   << dcKey() << std::dec
-                  << ", dci_per_worker=" << config.rdma_dc_num_dci;
+                  << ", dci_per_worker=" << config.rdma_dc_num_dci
+                  << ", worker_td=" << workerThreadDomainCount() << "/"
+                  << transfer_worker_count_
+                  << ", lockless_cq=" << locklessCqCount() << "/"
+                  << transfer_worker_count_;
     }
 
     return 0;
@@ -605,6 +660,12 @@ int RdmaContext::deconstruct() {
         }
     }
     cq_list_.clear();
+    lockless_cq_count_ = 0;
+
+    // Destroy per-worker parent domains and thread domains only after all
+    // DCI QPs and CQs created under them have been destroyed, and before
+    // deallocating the base PD.
+    worker_domains_.clear();
 
     if (event_fd_ >= 0) {
         if (close(event_fd_)) LOG(ERROR) << "Failed to close epoll fd";
@@ -1288,6 +1349,24 @@ bool RdmaContext::dcEnabled() const {
     return dc_context_ && dc_context_->initialized();
 }
 
+ibv_pd *RdmaContext::workerPd(int worker_id) const {
+    if (worker_id >= 0 &&
+        static_cast<size_t>(worker_id) < worker_domains_.size() &&
+        worker_domains_[static_cast<size_t>(worker_id)]) {
+        return worker_domains_[static_cast<size_t>(worker_id)]->effectivePd(
+            pd_);
+    }
+    return pd_;
+}
+
+size_t RdmaContext::workerThreadDomainCount() const {
+    size_t count = 0;
+    for (const auto &domain : worker_domains_) {
+        if (domain && domain->valid()) ++count;
+    }
+    return count;
+}
+
 uint32_t RdmaContext::dctNum() const {
     return dc_context_ ? dc_context_->dctNum() : 0;
 }
@@ -1964,6 +2043,16 @@ int RdmaContext::joinNonblockingPollList(int event_fd, int data_fd) {
 }
 
 int RdmaContext::poll(int num_entries, ibv_wc *wc, int cq_index) {
+    if (cq_list_[cq_index].native_ex) {
+        int nr_poll = pollSingleThreadedCqEx(cq_list_[cq_index].native_ex,
+                                             num_entries, wc);
+        if (nr_poll < 0) {
+            LOG(ERROR) << "Failed to poll extended CQ " << cq_index
+                       << " of device " << device_name_;
+            return ERR_CONTEXT;
+        }
+        return nr_poll;
+    }
     int nr_poll = ibv_poll_cq(cq_list_[cq_index].native, num_entries, wc);
     if (nr_poll < 0) {
         LOG(ERROR) << "Failed to poll CQ " << cq_index << " of device "
