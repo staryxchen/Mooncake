@@ -165,6 +165,11 @@ endif()
 add_executable(endpoint_store_test ${WORKSPACE}/endpoint_store_test.cpp)
 target_link_libraries(endpoint_store_test PUBLIC transfer_engine gtest
                                                  gtest_main)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(endpoint_store_test
+                         PRIVATE -Werror=non-virtual-dtor
+                                 -Werror=delete-non-virtual-dtor)
+endif()
 add_test(NAME endpoint_store_test COMMAND endpoint_store_test)
 
 # Fingerprint, blob and option checks run without a VMM backend.

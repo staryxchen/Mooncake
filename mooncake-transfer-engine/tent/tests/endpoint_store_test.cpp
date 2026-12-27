@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <vector>
 
 #include "tent/transport/rdma/context.h"
 #include "tent/transport/rdma/endpoint.h"
@@ -145,6 +146,25 @@ TEST_P(EndpointStoreTest, ClearDeconstructsExternallyOwnedWaitingEndpoint) {
     EXPECT_EQ(endpoint->status(), RdmaEndPoint::EP_DESTROYED);
     endpoint.reset();
     EXPECT_TRUE(weak.expired());
+}
+
+TEST_P(EndpointStoreTest, PolymorphicDestructionReleasesWaitingEndpoints) {
+    std::unique_ptr<EndpointStore> store = makeStore();
+
+    constexpr size_t kEndpointCount = 4;
+    std::vector<std::weak_ptr<RdmaEndPoint>> weak_endpoints;
+    weak_endpoints.reserve(kEndpointCount);
+    for (size_t i = 0; i < kEndpointCount; ++i) {
+        auto endpoint = std::make_shared<RdmaEndPoint>();
+        weak_endpoints.push_back(endpoint);
+        insertWaiting(*store, std::move(endpoint));
+    }
+    ASSERT_EQ(waitingListSize(*store), kEndpointCount);
+
+    store.reset();
+    for (const auto& weak : weak_endpoints) {
+        EXPECT_TRUE(weak.expired());
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(AllStoreTypes, EndpointStoreTest,
