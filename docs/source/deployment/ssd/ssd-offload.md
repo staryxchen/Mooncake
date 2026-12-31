@@ -238,6 +238,7 @@ Caveats:
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
+| `MOONCAKE_OFFLOAD_READ_IO_THREADS` | `clamp(hardware_concurrency, 8, 32)` | Per-client worker thread count (`1–128`) for serving offload read RPCs (`batch_get_offload_object`, `batch_get_offload_object_ranges`). Initialized lazily and drained/joined during client teardown (`verify_disk_replica` uses a separate 2-thread pool so slow Master RPCs cannot starve SSD reads) |
 
 A heartbeat that stored offload work re-polls immediately, then uses the busy interval for one regular heartbeat interval after the last productive tick. A heartbeat that only deferred new work is not productive: during a busy burst the next busy poll flushes the carried tail, while an idle client keeps the regular interval. Successful managed-weight `OffloadStream` writes count as stored work. A failed heartbeat ends the busy window and returns to the regular maintenance deadline. Idle clients return to the regular interval. Promotion and disk-watermark maintenance run only on regular ticks, and shutdown or disk-fence notifications still wake the heartbeat immediately.
 
@@ -367,8 +368,15 @@ about 8 KiB more disk space (measured: 3% with 128 KiB values; about 12% with
 64 KiB + 100 B values by the layout), and the bucket size limit and the total
 size of written buckets count only keys and values, so it suits large values.
 Offloaded data is not left in the page cache. Where the filesystem refuses
-`O_DIRECT`, the same aligned writes go through the page cache. Buckets written
-this way remain readable with the option off.
+`O_DIRECT`, the same aligned writes go through the page cache. Where the kernel
+cannot pin the value buffers for `O_DIRECT` (for example USM, FabricMem,
+`ubshmem`, or external segments), the first write fails with `EFAULT`; that
+bucket is copied and written again, a warning is logged once, and from then on
+every value is copied into the per-thread buffer before it is written. That
+buffer then grows to one padded bucket per writer thread (about
+`MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES`, 256 MB by default) and is kept until the thread exits, which adds to
+the process's RSS. Buckets written this way remain readable with the option
+off.
 
 (ssd-offload-ordered-buckets)=
 
